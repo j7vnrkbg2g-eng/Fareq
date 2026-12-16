@@ -404,20 +404,30 @@ function EmptyState({ type, onAdd }) {
 
 // ─── CSS ──────────────────────────────────────────────────────────
 // ضع هنا كتلة CSS الحالية كما هي، بعد تطبيق تعديل الخط المذكور في الملاحظات
-const CSS = `
-@import url('https://fonts.googleapis.com/css2?family=Sora:wght@300;400;500;600;700&display=swap');
+// خط التطبيق والمطبوعات (العقد والتقرير المالي): Tajawal
+const TAJAWAL_WEIGHTS = { 200:"ExtraLight", 300:"Light", 400:"Regular", 500:"Medium", 700:"Bold", 800:"ExtraBold", 900:"Black" };
+const tajawalFaces = (origin = "") => Object.entries(TAJAWAL_WEIGHTS).map(([w,n]) =>
+  `@font-face{font-family:'Tajawal';src:url('${origin}/fonts/tajawal/Tajawal-${n}.ttf') format('truetype');font-weight:${w};font-style:normal;font-display:swap;}`
+).join("\n");
 
-@font-face{font-family:'Thmanyah Sans';src:url('/fonts/thmanyah-sans-regular.woff2') format('woff2');font-weight:400;font-display:swap;}
-@font-face{font-family:'Thmanyah Sans';src:url('/fonts/thmanyah-sans-medium.woff2') format('woff2');font-weight:500;font-display:swap;}
-@font-face{font-family:'Thmanyah Sans';src:url('/fonts/thmanyah-sans-bold.otf') format('opentype');font-weight:100 900;font-display:swap;}
-@font-face{font-family:'Thmanyah Display';src:url('/fonts/thmanyah-display-bold.woff2') format('woff2');font-weight:700;font-display:swap;}
+// يطبع النافذة بعد تحميل الخط، حتى لا يخرج الـ PDF بخط بديل
+const printWhenReady = async (w) => {
+  const wait = ms => new Promise(res => setTimeout(res, ms));
+  const fonts = Object.keys(TAJAWAL_WEIGHTS).map(n => w.document.fonts.load(`${n} 16px Tajawal`, "عقد 123"));
+  await Promise.all([wait(500), Promise.race([Promise.allSettled(fonts), wait(5000)])]);
+  if (w.closed) return;
+  w.focus(); w.print();
+};
+
+const CSS = `
+${tajawalFaces()}
 *{box-sizing:border-box;margin:0;padding:0;}
 :root {
   --bg:#f0f2f7; --surface:#ffffff; --surface2:#e8ebf4; --surface3:#dde1ef;
   --glass-bg:rgba(255,255,255,0.72); --glass-blur:blur(20px);
   --ac:##ffffff; --ac2:#00a85a; --ac-glow:rgba(111,191,147,0.25); --ac-faint:rgba(111,191,147,0.10); --ac-border:rgba(111,191,147,0.35);
   --text:#0d1b2a; --text2:#4a5568; --muted:#94a3b8; --muted2:#e2e8f0;
-  --danger:#d98289; --warn:#f59e0b; --card-border:rgba(255,255,255,0.8); --card-gap:10px; --font:'IBM Plex Sans Arabic',sans-serif;
+  --danger:#d98289; --warn:#f59e0b; --card-border:rgba(255,255,255,0.8); --card-gap:10px; --font:'Tajawal',sans-serif;
   --grad-card:linear-gradient(135deg,#1a2340 0%,#0f1829 60%,#0a1020 100%);
   --grad-accent:linear-gradient(135deg,#ffffff,##ffffff);
   --shadow-card:0 8px 32px rgba(0,0,0,0.12),0 2px 8px rgba(0,0,0,0.08);
@@ -896,8 +906,6 @@ body{display:block !important;place-items:unset !important;margin:0 !important;m
 @media(max-width:500px){.fgrid{grid-template-columns:1fr}.ffl{grid-column:1}.pgrid{grid-template-columns:1fr}}
 /* ═══════ Glass Brown Minimal ═══════ */
 :root,[data-theme="dark"],[data-theme="light"]{
-  --font:'Sora','Thmanyah Sans',sans-serif;
-  --font-head:'Sora','Thmanyah Sans',sans-serif;
   --bg:#120c09;--surface:rgba(255,255,255,0.04);--surface2:rgba(255,255,255,0.06);--surface3:rgba(255,255,255,0.09);
   --text:#f5efe9;--text2:rgba(245,239,233,0.70);--muted:rgba(245,239,233,0.45);--muted2:rgba(255,255,255,0.06);
   --line:rgba(255,255,255,0.05);--card-border:rgba(255,255,255,0.05);
@@ -1002,9 +1010,8 @@ html,body{background:#120c09;}
 :root,[data-theme="dark"],[data-theme="light"]{
   --ac:rgba(255,255,255,0.92);--ac2:#fff;
   --ac-glow:rgba(255,255,255,0.18);--ac-faint:rgba(255,255,255,0.07);--ac-border:rgba(255,255,255,0.22);
-  --font:'Thmanyah Sans','Sora',sans-serif;--font-head:'Thmanyah Sans','Sora',sans-serif;
 }
-html,body,input,select,textarea,button,div,span,p,a,label{font-family:'Thmanyah Sans','Sora',sans-serif !important;}
+html,body,body *{font-family:var(--font) !important;}
 
 /* الخلفية: رمادي فاتح ينزل لأسود + نيون خفيف جداً */
 html,body{background:#050505;}
@@ -1589,9 +1596,9 @@ const buildContractHTML = (c, co, opts={}, origin="") => {
   }
 
   return `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="UTF-8"/><title>عقد - ${esc(c.clientName)}</title><style>
-@font-face{font-family:'Tjwal';src:url('${origin}/fonts/tjwal.otf') format('opentype');font-weight:100 900;}
+${tajawalFaces(origin)}
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Tjwal',sans-serif;direction:rtl;color:#222;background:#fff;padding:30px 40px;font-size:13px;line-height:1.8}
+body{font-family:'Tajawal',sans-serif;direction:rtl;color:#222;background:#fff;padding:30px 40px;font-size:13px;line-height:1.8}
 .hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid ${RED};padding-bottom:12px;margin-bottom:16px}
 .hdr img{height:70px;display:block;margin-bottom:4px}
 .ttl{font-size:20px;font-weight:800;color:${RED}}
@@ -1819,7 +1826,7 @@ function ContractViewModal({ c, onClose, onPdfExported, companyProfile, pdfOptio
     const w = window.open("","_blank");
     w.document.write(buildContractHTML(c, companyProfile||{}, pdfOptions||{}, window.location.origin));
     w.document.close();
-    setTimeout(()=>{ w.focus(); w.print(); },500);
+    printWhenReady(w);
     onPdfExported(c.id);
   };
 
@@ -2293,8 +2300,8 @@ function IncomeScreen({ contracts, clients, onRefresh }) {
   const exportReport = () => {
     const w = window.open("","_blank");
     const rows = contracts.map(c=>`<tr><td>${esc(KIND_LBL[contractCat(c)])}</td><td>${esc(c.clientName)}</td><td>${fmt(totalOf(c),c.currency)}</td><td>${fmt(paidOf(c),c.currency)}</td><td>${SL[c.status]}</td><td>${fmtDate(c.startDate)}</td></tr>`).join("");
-    w.document.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"/><title>تقرير مالي — فارق</title><style>@font-face{font-family:'Tjwal';src:url('${window.location.origin}/fonts/tjwal.otf') format('opentype');}body{font-family:'Tjwal',sans-serif;direction:rtl;color:#111;padding:32px;}table{width:100%;border-collapse:collapse;margin-top:20px;}th,td{border:1px solid #e6c4c2;padding:8px 12px;text-align:right;}th{background:#b5524f;color:#fff;font-weight:700;}h2{margin-bottom:4px;color:#b5524f;}p{color:#666;font-size:13px;}</style></head><body><h2>تقرير مالي — شركة فارق للإنتاج</h2><p>تاريخ التصدير: ${new Date().toLocaleDateString("ar-LY")}</p><p>إجمالي المحصّل: ${fmt(allCollected)} | غير محصّل: ${fmt(pend)}</p><table><thead><tr><th>النوع</th><th>العميل</th><th>إجمالي العقد</th><th>المحصّل</th><th>الحالة</th><th>تاريخ البدء</th></tr></thead><tbody>${rows}</tbody></table></body></html>`);
-    w.document.close(); setTimeout(()=>{ w.focus(); w.print(); },500);
+    w.document.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"/><title>تقرير مالي — فارق</title><style>${tajawalFaces(window.location.origin)}body{font-family:'Tajawal',sans-serif;direction:rtl;color:#111;padding:32px;}table{width:100%;border-collapse:collapse;margin-top:20px;}th,td{border:1px solid #e6c4c2;padding:8px 12px;text-align:right;}th{background:#b5524f;color:#fff;font-weight:700;}h2{margin-bottom:4px;color:#b5524f;}p{color:#666;font-size:13px;}</style></head><body><h2>تقرير مالي — شركة فارق للإنتاج</h2><p>تاريخ التصدير: ${new Date().toLocaleDateString("ar-LY")}</p><p>إجمالي المحصّل: ${fmt(allCollected)} | غير محصّل: ${fmt(pend)}</p><table><thead><tr><th>النوع</th><th>العميل</th><th>إجمالي العقد</th><th>المحصّل</th><th>الحالة</th><th>تاريخ البدء</th></tr></thead><tbody>${rows}</tbody></table></body></html>`);
+    w.document.close(); printWhenReady(w);
   };
 
   return (
