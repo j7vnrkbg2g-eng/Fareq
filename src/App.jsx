@@ -83,6 +83,19 @@ const pay = c => {
   const fin = full ? 0 : vPart/2;
   return { sign, fin, total: sign+fin };
 };
+// يكتمل العقد فقط إذا دُفعت كل الدفعات وتنفذت كل الفيديوهات
+const isFulfilled = c => {
+  const paid = c.deposit50Paid && (pay(c).fin<=0 || c.final50Paid);
+  return !!paid && Number(c.videoDone||0) >= Number(c.videoCount||0);
+};
+// الحالة الجديدة بعد تعديل الدفع أو الفيديوهات: تتغير فقط عندما يتحقق شرط الاكتمال أو يزول
+const autoStatus = (prev, next) => {
+  if (next.status==="cancelled") return next.status;
+  const was = !!prev && isFulfilled(prev), now = isFulfilled(next);
+  if (now && !was) return "completed";
+  if (!now && was && prev.status==="completed" && next.status==="completed") return "active";
+  return next.status;
+};
 // حصة الشركة فقط: الفيديوهات + مكسب التصاميم والإعلانات (بدون الوجه الإعلامي)
 const companyPart = c => {
   const items = getItems(c);
@@ -410,12 +423,47 @@ const tajawalFaces = (origin = "") => Object.entries(TAJAWAL_WEIGHTS).map(([w,n]
   `@font-face{font-family:'Tajawal';src:url('${origin}/fonts/tajawal/Tajawal-${n}.ttf') format('truetype');font-weight:${w};font-style:normal;font-display:swap;}`
 ).join("\n");
 
-// يطبع النافذة بعد تحميل الخط، حتى لا يخرج الـ PDF بخط بديل
-const printWhenReady = async (w) => {
+// يوزّع محتوى العقد على صفحات A4، حتى لا ينقطع مربع أو شرط بين صفحتين
+const paginate = (doc) => {
+  const first = doc.querySelector(".sheet");
+  if (!first) return;
+  const blocks = [...first.querySelector(".flow").children];
+  const blank = first.cloneNode(true);
+  blank.querySelector(".flow").replaceChildren();
+  let flow = first.querySelector(".flow");
+  flow.replaceChildren();
+  blocks.forEach(b => {
+    flow.appendChild(b);
+    if (flow.scrollHeight <= flow.clientHeight + 1) return;
+    const move = [b];
+    while (move[0].previousElementSibling?.hasAttribute("data-keep")) move.unshift(move[0].previousElementSibling);
+    if (move[0] === flow.firstElementChild) return;
+    const sheet = blank.cloneNode(true);
+    doc.body.appendChild(sheet);
+    flow = sheet.querySelector(".flow");
+    flow.append(...move);
+  });
+  const pages = [...doc.querySelectorAll(".pg")];
+  pages.forEach((p,i) => { p.textContent = `صفحة ${i+1} من ${pages.length}`; });
+};
+
+// يفتح نافذة الطباعة. نكتب المحتوى بـ innerHTML وليس document.write، لأن document.write
+// يعطي النافذة رابط التطبيق فيطبعه المتصفح أسفل الورقة. هكذا يبقى رابطها about:blank.
+const printHTML = async (html) => {
+  const w = window.open("","_blank");
+  if (!w) { alert("المتصفح منع فتح نافذة الطباعة. اسمح بالنوافذ المنبثقة ثم حاول مرة أخرى."); return; }
+  const doc = w.document;
+  doc.documentElement.lang = "ar"; doc.documentElement.dir = "rtl";
+  doc.documentElement.innerHTML = html;
   const wait = ms => new Promise(res => setTimeout(res, ms));
-  const fonts = Object.keys(TAJAWAL_WEIGHTS).map(n => w.document.fonts.load(`${n} 16px Tajawal`, "عقد 123"));
-  await Promise.all([wait(500), Promise.race([Promise.allSettled(fonts), wait(5000)])]);
+  // ننتظر الخط واللوقو، حتى لا يخرج الـ PDF بخط بديل أو بدون لوقو
+  const ready = [
+    ...Object.keys(TAJAWAL_WEIGHTS).map(n => doc.fonts.load(`${n} 16px Tajawal`, "عقد 123")),
+    ...[...doc.images].map(i => i.decode()),
+  ];
+  await Promise.all([wait(500), Promise.race([Promise.allSettled(ready), wait(5000)])]);
   if (w.closed) return;
+  paginate(doc);
   w.focus(); w.print();
 };
 
@@ -1539,113 +1587,155 @@ function ContractModal({ contract, clients, onClose, onSave, defaultCurrency }) 
 
 // ─── PDF: بناء العقد المطبوع ──────────────────────────────────────
 const esc = s => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-const RED = "#b5524f", REDL = "#f8ecec", REDB = "#e6c4c2";
+// ─── تصميم العقد المطبوع (بهوية كتالوج الأسعار: أبيض / أسود / رصاصي + لمسة حمراء) ───
+const CONTRACT_CSS = `
+@page{size:A4;margin:0}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+html,body{background:#fff}
+body{font-family:'Tajawal',sans-serif;direction:rtl;color:#111;font-size:13.5px;line-height:1.6}
+table{font:inherit;color:inherit}
+.sheet{position:relative;z-index:0;width:210mm;height:296.5mm;margin:0 auto;overflow:hidden;padding:9mm 13mm 8mm;display:flex;flex-direction:column;background:linear-gradient(155deg,#fafaf9 0%,#f1f1ef 50%,#e6e6e4 100%)}
+.sheet+.sheet{break-before:page;page-break-before:always}
+.bg{position:absolute;inset:0;z-index:-1;overflow:hidden}
+.bg svg{position:absolute;inset:0;width:100%;height:100%}
+.mark{position:absolute;background-repeat:no-repeat;opacity:.075}
+.m1{width:540px;height:520px;left:-150px;top:-70px;background-size:3900px auto;background-position:-1425px -480px;transform:rotate(-8deg)}
+.m2{width:520px;height:460px;right:-170px;bottom:-60px;background-size:3900px auto;background-position:-2110px -480px;transform:rotate(-8deg)}
+.flow{flex:1;min-height:0;overflow:hidden;padding:0 12px}
+.foot{display:flex;align-items:center;gap:14px;font-size:12px;font-weight:700;padding:8px 12px 0}
+.foot i{flex:1;height:1.5px;background:#111}
+.hdr{display:flex;justify-content:space-between;align-items:center;padding-bottom:6px}
+.hdr img{height:92px;display:block;margin-right:-34px}
+.hdr .no{font-size:11.5px;color:#666;margin-top:12px;text-align:left}
+.tag{position:relative;z-index:0;display:inline-block;background:#111;color:#fff;font-weight:800;font-size:16px;line-height:1.3;padding:7px 14px 5px}
+.tag::before{content:"";position:absolute;z-index:-2;inset:-7px -10px -7px -14px;background:rgba(0,0,0,.2)}
+.tag::after{content:"";position:absolute;z-index:-1;inset:0;background:#111}
+.h{padding:14px 0 12px}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:8px 0 4px}
+.party{border:2px solid #111;background:rgba(255,255,255,.65)}
+.party .t{background:#111;color:#fff;font-weight:800;font-size:13.5px;padding:6px 14px 4px}
+.party .b{padding:9px 14px 8px}
+.party .n{font-size:17px;font-weight:800;line-height:1.4;margin-bottom:2px}
+.r{display:flex;gap:6px}
+.r span{color:#666;white-space:nowrap}
+.r b{font-weight:500;overflow-wrap:anywhere}
+.lead{font-weight:700;padding-bottom:4px}
+.li{position:relative;padding:2px 18px 2px 0;overflow-wrap:anywhere}
+.li::before{content:"";position:absolute;right:1px;top:10px;width:7px;height:7px;background:#111}
+.li.red::before{background:#e1251b}
+.dots{display:flex;align-items:baseline;gap:10px}
+.dots i{flex:1;border-bottom:2px dotted #999}
+.dots b{font-size:17px;font-weight:800}
+.dots small,.pay small{font-size:11.5px;font-weight:500;color:#666}
+.term{font-size:13px;line-height:1.5}
+.term::before{top:8px}
+.note{white-space:pre-wrap;overflow-wrap:anywhere}
+.tbl{padding-top:18px}
+table{width:100%;border-collapse:collapse;border:2px solid #111;background:rgba(255,255,255,.65);font-size:12.5px}
+th{background:#111;color:#fff;font-weight:700;padding:8px 6px 6px}
+td{padding:8px 6px 6px;text-align:center;border-bottom:1px solid #cfcfcd}
+tbody tr:nth-child(even) td{background:rgba(0,0,0,.05)}
+tfoot td{font-weight:800;background:#d2d2d0;border-top:2px solid #111;border-bottom:0}
+.pay{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding-top:12px}
+.pay div{border:2px solid #111;background:rgba(255,255,255,.65);text-align:center;padding:9px 8px 6px;font-size:12.5px;font-weight:700;line-height:1.4}
+.pay b{display:block;font-size:23px;font-weight:900;line-height:1.3}
+.pay .k{background:#111;color:#fff}
+.pay .red{background:#e1251b;border-color:#e1251b;color:#fff}
+.pay .k small,.pay .red small{color:inherit}
+.sig{padding-top:24px}
+.sig .b{padding:12px 14px 16px}
+.sig .f{display:flex;align-items:flex-end;gap:8px;height:38px;font-size:12.5px;font-weight:500}
+.sig .f.s{height:64px}
+.sig .f i{flex:1;border-bottom:1.5px dotted #777;margin-bottom:5px}
+`;
 
 const buildContractHTML = (c, co, opts={}, origin="") => {
   const inc = k => opts[k] !== false;
   const items = getItems(c);
-  const cur = c.currency || "LYD";
+  const cur = (c.currency || "LYD") === "LYD" ? "د.ل" : c.currency === "USD" ? "دولار" : esc(c.currency);
   const full = c.paymentMethod === "100";
-  const money = n => Number(n||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+  const money = n => { const v = Number(n||0); return v.toLocaleString("en-US",{minimumFractionDigits:Number.isInteger(v)?0:2,maximumFractionDigits:2}); };
+  const amt = n => `${money(n)}&nbsp;${cur}`;
   const dt = d => { if(!d) return "—"; const x = new Date(d); return `${String(x.getDate()).padStart(2,"0")}/${String(x.getMonth()+1).padStart(2,"0")}/${x.getFullYear()}`; };
+  const ltr = v => `<bdi dir="ltr">${esc(v)}</bdi>`;
+  // صيغة المعدود: 3–10 جمع، وغيرها مفرد (6 فيديوهات / 18 فيديو)
+  const plural = (n, one, many) => (n>=3 && n<=10) ? many : one;
 
-  const lines = [];
-  items.forEach(it => {
-    if (it.type==="video") {
-      lines.push({ name:"تصوير وإنتاج الفيديوهات", qty:it.qty, val:Number(it.amount||0), split:true });
-      if (Number(it.presenterAmount)>0) lines.push({ name:"مستحقات الوجه الإعلامي", qty:it.qty, val:Number(it.presenterAmount), split:true });
-    } else if (it.type==="design") {
-      lines.push({ name:"تصميم", qty:it.qty, val:Number(it.sale||0) });
-    } else {
-      lines.push({ name:"إدارة وتشغيل إعلان ممول", qty:"حملة", val:Number(it.sale||0) });
-    }
-  });
+  const coName = esc(co.name||"شركة فارق للإنتاج"), coPhone = co.phone||"0920953918";
+  const of = type => items.filter(i=>i.type===type);
+  const sum = (arr, k) => arr.reduce((s,i)=>s+Number(i[k]||0),0);
+  const videos = of("video"), designs = of("design"), ads = of("ad");
+  const vq = sum(videos,"qty"), dq = sum(designs,"qty");
+  const vAmt = sum(videos,"amount"), pAmt = sum(videos,"presenterAmount"), dAmt = sum(designs,"sale"), aAmt = sum(ads,"sale"), aUsd = sum(ads,"usd");
+  const vTxt = `عدد ${vq} ${plural(vq,"فيديو","فيديوهات")}`;
+  const dTxt = `عدد ${dq} ${plural(dq,"تصميم","تصاميم")} صور`;
 
-  let sumVal=0, sumNow=0, sumEnd=0;
-  const rowsHTML = lines.map((l,i)=>{
-    const now = l.split ? (full ? l.val : l.val/2) : l.val;
-    const end = l.split ? (full ? 0 : l.val/2) : 0;
-    sumVal+=l.val; sumNow+=now; sumEnd+=end;
-    return `<tr><td>${i+1}</td><td>${esc(l.name)}</td><td>${esc(l.qty)}</td><td>${money(l.val)}</td><td>${money(now)}</td><td>${money(end)}</td></tr>`;
-  }).join("");
+  const rows = [];
+  if (videos.length) rows.push({ name:"تصوير وإنتاج الفيديوهات", money:"قيمة الفيديوهات", qty:vq, val:vAmt, split:true });
+  if (pAmt>0) rows.push({ name:"الوجه الإعلامي", money:"قيمة الوجه الإعلامي", qty:vq, val:pAmt, split:true });
+  if (designs.length) rows.push({ name:"تصاميم الصور", money:"قيمة التصاميم", qty:dq, val:dAmt });
+  if (ads.length) rows.push({ name:"الإعلانات الممولة", money:"قيمة الإعلانات الممولة", qty:aUsd>0?`${money(aUsd)}$`:"حملة", val:aAmt });
+  rows.forEach(r=>{ r.end = r.split && !full ? r.val/2 : 0; r.now = r.val - r.end; });
+  const tVal = sum(rows,"val"), tNow = sum(rows,"now"), tEnd = sum(rows,"end");
 
+  const subject = [];
+  if (videos.length) subject.push(`تصوير وإنتاج ${vTxt}`);
+  if (designs.length) subject.push(`تصميم ${dTxt}`);
+  if (ads.length) subject.push(aUsd>0 ? `تنفيذ إعلانات ممولة بقيمة ${ltr(`${money(aUsd)}$`)}` : "تنفيذ الإعلانات الممولة المتفق عليها");
+
+  const payTerm = v => full
+    ? "ويلتزم الطرف الثاني بدفع القيمة كاملة عند التوقيع"
+    : `ويلتزم الطرف الثاني بدفع 50% مقدّم عند التوقيع بقيمة ${amt(v/2)} ونصف القيمة الأخرى يتم دفعها عند تسليم آخر فيديو أو عند انتهاء مدة العقد`;
   const terms = [];
-  const vq = items.filter(i=>i.type==="video").reduce((s,i)=>s+Number(i.qty||0),0);
-  const dq = items.filter(i=>i.type==="design").reduce((s,i)=>s+Number(i.qty||0),0);
-  if (items.some(i=>i.type==="video")) {
-    terms.push(`يلتزم الطرف الأول بتصوير وإنتاج عدد (${vq}) فيديوهات`);
-    terms.push("يلتزم الطرف الثاني بتوفير المعلومات والمنتجات اللازمة للتصوير");
-    terms.push("يحق للطرف الثاني طلب تعديل واحد لكل فيديو");
-    terms.push("يحق للطرف الأول استخدام الفيديوهات في معرض أعماله");
-  }
-  if (items.some(i=>i.type==="design")) {
-    terms.push(`يلتزم الطرف الأول بتسليم عدد (${dq}) تصاميم، ويحق للطرف الثاني طلب جولة تعديل واحدة لكل تصميم`);
-  }
-  if (items.some(i=>i.type==="ad")) {
-    terms.push("يلتزم الطرف الأول بإدارة الحملة الإعلانية المتفق عليها، والميزانية الإعلانية على حساب الطرف الثاني ولا تدخل في قيمة العقد");
-    terms.push("لا يضمن الطرف الأول تحقيق نتائج محددة للحملة الإعلانية");
-  }
-  terms.push("لا يحق للطرف الثاني إلغاء العقد بعد تنفيذ نصف عدد الفيديوهات المتفق عليها");
-  terms.push("في حالة الإلغاء بعد البدء لا يتم استرجاع الدفعة المقدمة");
-  terms.push("يحق للطرف الثاني استخدام المواد المسلَّمة لأغراضه التسويقية");
-  if (items.some(i=>i.type!=="video")) terms.push("تُدفع قيمة التصاميم والإعلانات الممولة بالكامل عند توقيع العقد");
-  if (items.some(i=>i.type==="video")) {
-    terms.push(full
-      ? "تُدفع قيمة الفيديوهات والوجه الإعلامي كاملة عند توقيع العقد"
-      : "تُدفع قيمة الفيديوهات والوجه الإعلامي بنسبة 50% عند التوقيع و50% عند انتهاء مدة العقد");
-  }
+  if (videos.length) terms.push(`يلتزم الطرف الأول بتصوير وإنتاج ${vTxt} بقيمة ${amt(vAmt)}، ${payTerm(vAmt)}`);
+  if (pAmt>0) terms.push(`يلتزم الطرف الأول بتوفير الوجه الإعلامي للظهور في ${vTxt} بقيمة ${amt(pAmt)}، ${payTerm(pAmt)}`);
+  if (designs.length) terms.push(`يلتزم الطرف الأول بتسليم ${dTxt}`);
+  if (ads.length) terms.push("يلتزم الطرف الأول بتنفيذ الإعلانات الممولة بالقيمة المتفق عليها");
+  if (designs.length || ads.length) terms.push(`يلتزم الطرف الثاني بدفع قيمة ${[designs.length&&"التصاميم", ads.length&&"الإعلانات الممولة"].filter(Boolean).join(" و")} بالكامل عند التوقيع`);
+  terms.push("يلتزم الطرف الثاني بتوفير المعلومات / المنتجات المطلوبة");
+  if (videos.length) terms.push(
+    "يحق للطرف الثاني طلب تعديل واحد لكل فيديو",
+    "لا يحق للطرف الثاني إلغاء العقد بعد تنفيذ نصف عدد الفيديوهات المتفق عليها",
+    "في حالة إلغاء العقد بعد التوقيع وقبل تنفيذ نصف الفيديوهات المتفق عليها لا يتم استرجاع الدفعة المقدمة",
+    "يحق للطرف الثاني استخدام الفيديوهات لأغراضه التسويقية",
+    "يحق للطرف الأول استخدام الفيديوهات في معرض أعماله",
+  );
 
-  return `<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="UTF-8"/><title>عقد - ${esc(c.clientName)}</title><style>
-${tajawalFaces(origin)}
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Tajawal',sans-serif;direction:rtl;color:#222;background:#fff;padding:30px 40px;font-size:13px;line-height:1.8}
-.hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid ${RED};padding-bottom:12px;margin-bottom:16px}
-.hdr img{height:70px;display:block;margin-bottom:4px}
-.ttl{font-size:20px;font-weight:800;color:${RED}}
-.meta{font-size:11px;color:#666}
-h3{font-size:14px;color:${RED};border-right:3px solid ${RED};padding-right:8px;margin:18px 0 8px}
-.g2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.box{border:1px solid ${REDB};border-radius:8px;padding:10px 12px}
-.box .bl{font-size:11px;font-weight:800;color:${RED};margin-bottom:4px}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th{background:${RED};color:#fff;padding:7px 6px;font-weight:700}
-td{border-bottom:1px solid #eee;padding:7px 6px;text-align:center}
-tbody tr:nth-child(even) td{background:${REDL}}
-tfoot td{font-weight:800;background:${REDL};border-top:2px solid ${RED}}
-.sum{margin-top:12px;background:${RED};color:#fff;border-radius:8px;padding:10px 14px;display:flex;justify-content:space-between;font-weight:800;font-size:14px}
-.sub{display:flex;justify-content:space-between;font-size:12px;margin-top:6px;padding:0 4px;color:#444}
-ol{padding-right:18px}
-li{margin:3px 0}
-li::marker{color:${RED};font-weight:800}
-.note{font-size:11px;color:#444}
-.sig{display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:30px}
-.sig .t{font-size:12px;font-weight:700;text-align:center;color:${RED}}
-.sig .ln{margin-top:44px;border-bottom:1.5px dashed ${REDB}}
-.sig .f{margin-top:10px;font-size:12px}
-</style></head><body>
-<div class="hdr">
-  <div>${inc("includeLogo")?`<img src="${origin}/logo.png" alt=""/>`:""}<div class="meta">${esc(co.phone||"0920953918")}</div></div>
-  <div style="text-align:left"><div class="ttl">عقد خدمات إنتاج</div><div class="meta">عقد رقم: ${esc(c.id)}</div><div class="meta">تاريخ البدء: ${dt(c.startDate)}</div>${c.endDate?`<div class="meta">تاريخ الانتهاء: ${dt(c.endDate)}</div>`:""}</div>
-</div>
+  // data-keep: العنوان لا ينفصل عن أول سطر بعده عند الانتقال لصفحة جديدة
+  const head = t => `<div class="h" data-keep><span class="tag">${t}</span></div>`;
+  const row = (l, v) => v ? `<div class="r"><span>${l}:</span><b>${v}</b></div>` : "";
+  const party = (t, name, body) => `<div class="party"><div class="t">${t}</div><div class="b"><div class="n">${name}</div>${body}</div></div>`;
+  const sign = (t, name) => party(t, name, `<div class="f s">مكان التوقيع:<i></i></div><div class="f">اسم الموقع الثلاثي:<i></i></div><div class="f">منصبه / صفته:<i></i></div>`);
+  const logo = `background-image:url('${origin}/logo.png')`;
+
+  return `<head><meta charset="UTF-8"/><meta name="viewport" content="width=794"/><title>عقد - ${esc(c.clientName)}</title><style>${tajawalFaces(origin)}${CONTRACT_CSS}</style></head><body>
+<div class="sheet">
+<div class="bg"><svg viewBox="0 0 794 1121" fill="none" stroke="#000" stroke-opacity=".1"><circle cx="300" cy="420" r="390"/><circle cx="520" cy="900" r="330"/><path d="M110 0V1121M748 0V1121M0 150H794M0 1010H794"/></svg><div class="mark m1" style="${logo}"></div><div class="mark m2" style="${logo}"></div></div>
+<div class="flow">
+<div class="hdr"><div>${inc("includeLogo")?`<img src="${origin}/logo.png" alt=""/>`:""}</div><div><span class="tag">عقد خدمات إنتاج</span><div class="no">عقد رقم: ${ltr(c.id)}</div></div></div>
 <div class="g2">
-  <div class="box"><div class="bl">الطرف الأول</div><div>الاسم: ${esc(co.name||"شركة فارق للإنتاج")}</div><div>الهاتف: ${esc(co.phone||"0920953918")}</div></div>
-  <div class="box"><div class="bl">الطرف الثاني</div><div>الاسم: ${esc(c.clientName)}</div><div>العنوان: ${esc(c.clientAddress)}</div><div>الهاتف: ${esc(c.clientPhone)}</div></div>
+${party("الطرف الأول", coName, row("الهاتف", ltr(coPhone)))}
+${party("الطرف الثاني", esc(c.clientName), row("الهاتف", c.clientPhone&&ltr(c.clientPhone)) + row("العنوان", esc(c.clientAddress)))}
 </div>
-${inc("includePayment") ? `
-<h3>البنود والقيم المالية</h3>
-<table><thead><tr><th>#</th><th>البند</th><th>الكمية</th><th>القيمة (${cur})</th><th>يُدفع الآن</th><th>عند نهاية المدة</th></tr></thead>
-<tbody>${rowsHTML}</tbody>
-<tfoot><tr><td colspan="3">المجموع</td><td>${money(sumVal)}</td><td>${money(sumNow)}</td><td>${money(sumEnd)}</td></tr></tfoot></table>
-<div class="sum"><span>الإجمالي الكلي</span><span>${money(sumVal)} ${cur}</span></div>
-<div class="sub"><span>يُدفع الآن: ${money(sumNow)} ${cur}</span><span>عند نهاية المدة: ${money(sumEnd)} ${cur}</span></div>` : ""}
-${inc("includeTerms") ? `<h3>الشروط والأحكام</h3><ol>${terms.map(t=>`<li>${esc(t)}</li>`).join("")}</ol>` : ""}
-${c.notes ? `<h3>ملاحظات</h3><div class="note">${esc(c.notes)}</div>` : ""}
-${inc("includeSignature") ? `
-<div class="sig">
-  <div><div class="t">الطرف الأول — ${esc(co.name||"شركة فارق للإنتاج")}</div><div class="ln"></div><div class="f">اسم الموقع الثلاثي: ___________________</div><div class="f">صفته / منصبه: ___________________</div></div>
-  <div><div class="t">الطرف الثاني — ${esc(c.clientName||"___________")}</div><div class="ln"></div><div class="f">اسم الموقع الثلاثي: ___________________</div><div class="f">صفته / منصبه: ___________________</div></div>
-</div>` : ""}
-</body></html>`;
+${head("موضوع العقد")}
+<div class="lead" data-keep>يلتزم الطرف الأول بتقديم الخدمات الآتية:</div>
+${subject.map(t=>`<div class="li red">${t}</div>`).join("")}
+${head("مدة العقد")}
+<div>${c.endDate ? `تبدأ من <b>${dt(c.startDate)}</b> وتنتهي في <b>${dt(c.endDate)}</b>` : `تبدأ من <b>${dt(c.startDate)}</b>`}</div>
+${inc("includePayment") ? `${head("القيمة المالية")}
+${rows.map(r=>`<div class="li red dots">${r.money}<i></i><span><b>${money(r.val)}</b> <small>${cur}</small></span></div>`).join("")}` : ""}
+${inc("includeTerms") ? `${head("الشروط والأحكام")}
+${terms.map(t=>`<div class="li term">${t}</div>`).join("")}` : ""}
+${c.notes ? `${head("ملاحظات")}<div class="note">${esc(c.notes)}</div>` : ""}
+${inc("includePayment") ? `<div class="tbl" data-keep><table><thead><tr><th>#</th><th>البند</th><th>الكمية</th><th>القيمة (${cur})</th><th>يُدفع عند التوقيع</th><th>عند نهاية المدة</th></tr></thead>
+<tbody>${rows.map((r,i)=>`<tr><td>${i+1}</td><td>${r.name}</td><td><bdi dir="ltr">${r.qty}</bdi></td><td>${money(r.val)}</td><td>${money(r.now)}</td><td>${money(r.end)}</td></tr>`).join("")}</tbody>
+<tfoot><tr><td></td><td>المجموع</td><td></td><td>${money(tVal)}</td><td>${money(tNow)}</td><td>${money(tEnd)}</td></tr></tfoot></table></div>
+<div class="pay" data-keep><div class="k">الإجمالي الكلي<b>${money(tVal)}</b><small>${cur}</small></div><div class="red">يُدفع عند التوقيع<b>${money(tNow)}</b><small>${cur}</small></div><div>عند نهاية المدة<b>${money(tEnd)}</b><small>${cur}</small></div></div>` : ""}
+${inc("includeSignature") ? `<div class="g2 sig">${sign("الطرف الأول", coName)}${sign("الطرف الثاني", esc(c.clientName)||"&nbsp;")}</div>` : ""}
+</div>
+<div class="foot">${ltr(coPhone)}<i></i><span class="pg"></span></div>
+</div>
+</body>`;
 };
 
 // ─── Video Dots ───────────────────────────────────────────────────
@@ -1823,10 +1913,7 @@ function ContractViewModal({ c, onClose, onPdfExported, companyProfile, pdfOptio
   const vc = Number(c.videoCount||0), vd = Number(c.videoDone||0);
 
   const exportPDF = () => {
-    const w = window.open("","_blank");
-    w.document.write(buildContractHTML(c, companyProfile||{}, pdfOptions||{}, window.location.origin));
-    w.document.close();
-    printWhenReady(w);
+    printHTML(buildContractHTML(c, companyProfile||{}, pdfOptions||{}, window.location.origin));
     onPdfExported(c.id);
   };
 
@@ -2298,10 +2385,8 @@ function IncomeScreen({ contracts, clients, onRefresh }) {
   ];
 
   const exportReport = () => {
-    const w = window.open("","_blank");
     const rows = contracts.map(c=>`<tr><td>${esc(KIND_LBL[contractCat(c)])}</td><td>${esc(c.clientName)}</td><td>${fmt(totalOf(c),c.currency)}</td><td>${fmt(paidOf(c),c.currency)}</td><td>${SL[c.status]}</td><td>${fmtDate(c.startDate)}</td></tr>`).join("");
-    w.document.write(`<!DOCTYPE html><html dir="rtl"><head><meta charset="UTF-8"/><title>تقرير مالي — فارق</title><style>${tajawalFaces(window.location.origin)}body{font-family:'Tajawal',sans-serif;direction:rtl;color:#111;padding:32px;}table{width:100%;border-collapse:collapse;margin-top:20px;}th,td{border:1px solid #e6c4c2;padding:8px 12px;text-align:right;}th{background:#b5524f;color:#fff;font-weight:700;}h2{margin-bottom:4px;color:#b5524f;}p{color:#666;font-size:13px;}</style></head><body><h2>تقرير مالي — شركة فارق للإنتاج</h2><p>تاريخ التصدير: ${new Date().toLocaleDateString("ar-LY")}</p><p>إجمالي المحصّل: ${fmt(allCollected)} | غير محصّل: ${fmt(pend)}</p><table><thead><tr><th>النوع</th><th>العميل</th><th>إجمالي العقد</th><th>المحصّل</th><th>الحالة</th><th>تاريخ البدء</th></tr></thead><tbody>${rows}</tbody></table></body></html>`);
-    w.document.close(); printWhenReady(w);
+    printHTML(`<head><meta charset="UTF-8"/><title>تقرير مالي — فارق</title><style>${tajawalFaces(window.location.origin)}@page{margin:0}body{margin:0;font-family:'Tajawal',sans-serif;direction:rtl;color:#111;padding:32px;}table{width:100%;border-collapse:collapse;font-size:14px;color:inherit;}tr{break-inside:avoid;}.sp td{border:0;height:28px;padding:0;}th,td{border:1px solid #e6c4c2;padding:8px 12px;text-align:right;}th{background:#b5524f;color:#fff;font-weight:700;}h2{margin-bottom:4px;color:#b5524f;}p{color:#666;font-size:13px;}</style></head><body><h2>تقرير مالي — شركة فارق للإنتاج</h2><p>تاريخ التصدير: ${new Date().toLocaleDateString("ar-LY")}</p><p>إجمالي المحصّل: ${fmt(allCollected)} | غير محصّل: ${fmt(pend)}</p><table><thead><tr class="sp"><td colspan="6"></td></tr><tr><th>النوع</th><th>العميل</th><th>إجمالي العقد</th><th>المحصّل</th><th>الحالة</th><th>تاريخ البدء</th></tr></thead><tbody>${rows}</tbody><tfoot><tr class="sp"><td colspan="6"></td></tr></tfoot></table></body>`);
   };
 
   return (
@@ -2890,14 +2975,15 @@ export default function App() {
   const addHist=(c,ns)=>c.status===ns?c.statusHistory||[]:[...(c.statusHistory||[]),{status:ns,date:new Date().toISOString()}];
 
   const saveContract = async c => {
-    let finalStatus = c.status;
-    if(c.endDate && c.status !== "cancelled" && c.status !== "completed"){
+    const prev = c.id ? contracts.find(x=>x.id===c.id) : null;
+    let finalStatus = autoStatus(prev, c);
+    if(c.endDate && finalStatus !== "cancelled" && finalStatus !== "completed"){
       const dLeft = daysDiff(c.endDate);
       const vc=Number(c.videoCount||0),vd=Number(c.videoDone||0);
       if(dLeft!==null && dLeft<0 && ((pay(c).fin>0 && !c.final50Paid)||(vc>0&&vd<vc))) finalStatus="pending";
     }
     const mergedC = {...c, status: finalStatus};
-    const hist=addHist(mergedC, finalStatus);
+    const hist=addHist(prev||mergedC, finalStatus);
     const d2s={...mergedC,statusHistory:hist};
     if (mergedC.id) {
       const {data}=await supabase.from("contracts").update(toDB(d2s)).eq("id",mergedC.id).select().single();
@@ -2921,26 +3007,21 @@ export default function App() {
   const togglePay=async(id,field)=>{
     const c=contracts.find(x=>x.id===id); if(!c) return;
     const updated={...c,[field]:!c[field]};
-    const vc=Number(updated.videoCount||0),vd=Number(updated.videoDone||0);
     if(field==="deposit50Paid"&&updated.deposit50Paid&&updated.status==="stand_by"){
       updated.status="active";
-      updated.statusHistory=addHist(c,"active");
     }
-    const p = pay(updated);
-    // الدفعة الأخيرة (أو الكاملة إذا لا يوجد دفعة ثانية) = اكتمال الدفع
-    const finalDone = p.fin>0 ? updated.final50Paid : updated.deposit50Paid;
-    if(finalDone){
-      updated.status="completed";
-      updated.statusHistory=addHist(c,"completed");
-      if(vc>0) updated.videoDone=vc;
-    }
+    updated.status=autoStatus(c,updated);
+    updated.statusHistory=addHist(c,updated.status);
     const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single();
     if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
   };
 
   const updateVideoDone=async(id,count)=>{
     const c=contracts.find(x=>x.id===id); if(!c) return;
-    const {data}=await supabase.from("contracts").update(toDB({...c,videoDone:count})).eq("id",id).select().single();
+    const updated={...c,videoDone:count};
+    updated.status=autoStatus(c,updated);
+    updated.statusHistory=addHist(c,updated.status);
+    const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single();
     if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
   };
 
