@@ -396,13 +396,13 @@ table{font:inherit;color:inherit}
 .bg{position:absolute;inset:0;z-index:-1;overflow:hidden}
 .bg svg{position:absolute;inset:0;width:100%;height:100%}
 .mark{position:absolute;background-repeat:no-repeat;opacity:.075}
-.m1{width:540px;height:520px;left:-150px;top:-70px;background-size:3900px auto;background-position:-1425px -480px;transform:rotate(-8deg)}
-.m2{width:520px;height:460px;right:-170px;bottom:-60px;background-size:3900px auto;background-position:-2110px -480px;transform:rotate(-8deg)}
+.m1{width:540px;height:520px;left:-150px;top:-70px;background-size:2397px auto;background-position:-684px -279px;transform:rotate(-8deg)}
+.m2{width:520px;height:460px;right:-170px;bottom:-60px;background-size:2397px auto;background-position:-1368px -279px;transform:rotate(-8deg)}
 .flow{flex:1;min-height:0;overflow:hidden;padding:0 12px}
 .foot{display:flex;align-items:center;gap:14px;font-size:12px;font-weight:700;padding:8px 12px 0}
 .foot i{flex:1;height:1.5px;background:#111}
 .hdr{display:flex;justify-content:space-between;align-items:center;padding-bottom:6px}
-.hdr img{height:92px;display:block;margin-right:-34px}
+.hdr img{height:80px;display:block}
 .hdr .no{font-size:11.5px;color:#666;margin-top:12px;text-align:left}
 .tag{position:relative;z-index:0;display:inline-block;background:#111;color:#fff;font-weight:800;font-size:16px;line-height:1.3;padding:7px 14px 5px}
 .tag::before{content:"";position:absolute;z-index:-2;inset:-7px -10px -7px -14px;background:rgba(0,0,0,.2)}
@@ -503,13 +503,13 @@ const buildContractHTML = (c, co, opts={}, origin="") => {
   const row = (l, v) => v ? `<div class="r"><span>${l}:</span><b>${v}</b></div>` : "";
   const party = (t, name, body) => `<div class="party"><div class="t">${t}</div><div class="b"><div class="n">${name}</div>${body}</div></div>`;
   const sign = (t, name) => party(t, name, `<div class="f s">مكان التوقيع:<i></i></div><div class="f">اسم الموقع الثلاثي:<i></i></div><div class="f">منصبه / صفته:<i></i></div>`);
-  const logo = `background-image:url('${origin}/logo.png')`;
+  const logo = `background-image:url('${origin}/logo-black.png')`;
 
   return `<head><meta charset="UTF-8"/><meta name="viewport" content="width=794"/><title>عقد - ${esc(c.clientName)}</title><style>${tajawalFaces(origin)}${CONTRACT_CSS}</style></head><body>
 <div class="sheet">
 <div class="bg"><svg viewBox="0 0 794 1121" fill="none" stroke="#000" stroke-opacity=".1"><circle cx="300" cy="420" r="390"/><circle cx="520" cy="900" r="330"/><path d="M110 0V1121M748 0V1121M0 150H794M0 1010H794"/></svg><div class="mark m1" style="${logo}"></div><div class="mark m2" style="${logo}"></div></div>
 <div class="flow">
-<div class="hdr"><div>${inc("includeLogo")?`<img src="${origin}/logo.png" alt=""/>`:""}</div><div><span class="tag">عقد خدمات إنتاج</span><div class="no">عقد رقم: ${ltr(c.id)}</div></div></div>
+<div class="hdr"><div>${inc("includeLogo")?`<img src="${origin}/logo-black.png" alt=""/>`:""}</div><div><span class="tag">عقد خدمات إنتاج</span><div class="no">عقد رقم: ${ltr(c.id)}</div></div></div>
 <div class="g2">
 ${party("الطرف الأول", coName, row("الهاتف", ltr(coPhone)))}
 ${party("الطرف الثاني", esc(c.clientName), row("الهاتف", c.clientPhone&&ltr(c.clientPhone)) + row("العنوان", esc(c.clientAddress)))}

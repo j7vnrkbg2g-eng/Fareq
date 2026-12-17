@@ -12,6 +12,7 @@
   --r:24px;--r-s:14px;
   --red:#f0283c;--red-grad:linear-gradient(180deg,#ff4a5c,#d8152a);--red-glow:0 6px 20px rgba(240,40,60,.38);
   color-scheme:dark;
+  --logo:url(/logo-white.png);
   --bg:#060405;
   --glow:radial-gradient(90% 420px at 85% -90px,rgba(150,18,38,.62),transparent 72%),radial-gradient(70% 300px at 10% -120px,rgba(110,12,28,.5),transparent 70%);
   --card:#161213;--glass:rgba(255,255,255,.07);--card-line:rgba(255,255,255,.08);--fill:rgba(255,255,255,.085);--fill-2:rgba(255,255,255,.14);--line:rgba(255,255,255,.07);
@@ -24,6 +25,7 @@
 :root[data-theme="light"]{
   color-scheme:light;
   --red:#d7182c;--red-grad:linear-gradient(180deg,#ec3346,#c91226);--red-glow:0 6px 18px rgba(215,24,44,.26);
+  --logo:url(/logo-black.png);
   --bg:#f4f2f1;
   --glow:radial-gradient(90% 420px at 85% -90px,rgba(240,70,90,.2),transparent 72%),radial-gradient(70% 300px at 10% -120px,rgba(240,70,90,.13),transparent 70%);
   --card:#fff;--glass:#fff;--card-line:rgba(20,10,12,.07);--fill:#f1eeed;--fill-2:#e5e0df;--line:rgba(20,10,12,.08);
@@ -53,8 +55,8 @@ small{font-size:var(--fs-s)}
 .topbar{max-width:632px;display:grid;grid-template-columns:1fr auto 1fr;gap:8px;align-items:center;flex-shrink:0;padding:calc(env(safe-area-inset-top) + 12px) 16px 10px}
 .topbar h1{font-size:var(--fs-l);font-weight:700;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .topbar>:last-child{justify-self:end}
-.logo{width:104px;height:41px;margin:auto;background:var(--text);-webkit-mask:url(/logo.png) -35px -11px/179px auto no-repeat;mask:url(/logo.png) -35px -11px/179px auto no-repeat}
-.logo.big{width:208px;height:82px;-webkit-mask-size:358px auto;mask-size:358px auto;-webkit-mask-position:-70px -22px;mask-position:-70px -22px}
+.logo{width:108px;height:43px;margin:auto;background:var(--logo) -1px -1px/113px auto no-repeat}
+.logo.big{width:256px;height:126px;background-size:256px auto;background-position:0 0}
 .round{display:inline-grid;place-items:center;width:44px;height:44px;border-radius:50%;background:var(--glass);border:1px solid var(--card-line);flex-shrink:0}
 .pill{display:inline-flex;border-radius:22px;background:var(--glass);border:1px solid var(--card-line)}
 .pill button{position:relative;display:grid;place-items:center;width:46px;height:42px}
