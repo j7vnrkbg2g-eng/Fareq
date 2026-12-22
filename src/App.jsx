@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, useContext, createContext } from "react";
 import { supabase } from "./supabaseclient";
 
 // ─── Utilities ────────────────────────────────────────────────────
@@ -6,6 +6,9 @@ const CUR = { LYD:"د.ل", USD:"$", SAR:"ر.س", AED:"د.إ" };
 const CUR_NAMES = { LYD:"دينار ليبي", SAR:"ريال سعودي", AED:"درهم إماراتي", USD:"دولار" };
 const num = n => { const x = Math.round((Number(n)||0)*100)/100; return x.toLocaleString("en-US", { minimumFractionDigits:Number.isInteger(x)?0:2, maximumFractionDigits:2 }); };
 const fmt = (n, cur = "LYD") => `${num(n)} ${CUR[cur]||cur}`;
+// المجاميع: كل عملة على حدة، لأن جمع الدولار مع الدينار يعطي رقماً غلط
+const sumCur = (list, get) => list.reduce((m,c)=>{ const k=c.currency||"LYD"; m[k]=(m[k]||0)+get(c); return m; },{});
+const curList = m => { const l=Object.keys({ ...CUR, ...m }).filter(k=>Math.abs(m[k]||0)>0.004).map(k=>[k,m[k]]); return l.length?l:[["LYD",0]]; };
 const fmtDate = d => d ? new Date(d).toLocaleDateString("ar-LY", { year: "numeric", month: "short", day: "numeric" }) : "";
 const daysDiff = (d) => { if (!d) return null; const t = new Date(); t.setHours(0,0,0,0); return Math.round((new Date(d)-t)/86400000); };
 const addMonths = (dateStr, months) => { const d = new Date(dateStr); d.setMonth(d.getMonth()+months); return d.toISOString().split("T")[0]; };
@@ -22,6 +25,9 @@ const saveSettings = s => { try { localStorage.setItem("fareq_settings", JSON.st
 // ─── Notification helpers ─────────────────────────────────────────
 const getStoredNotifs = () => { try { return JSON.parse(localStorage.getItem("fareq_notifs") || "[]"); } catch { return []; } };
 const saveNotifs = n => { try { localStorage.setItem("fareq_notifs", JSON.stringify(n)); } catch {} };
+
+const getReadNotifs = () => { try { return JSON.parse(localStorage.getItem("fareq_read") || "[]"); } catch { return []; } };
+const saveReadNotifs = n => { try { localStorage.setItem("fareq_read", JSON.stringify(n)); } catch { /* التخزين غير متاح */ } };
 
 // ─── Packages helpers ─────────────────────────────────────────────
 const getPackages = () => { try { return JSON.parse(localStorage.getItem("fareq_packages") || "[]"); } catch { return []; } };
@@ -53,21 +59,24 @@ const haptic = (type = "light") => {
 // ═══════════ Contract items & money logic ═══════════
 // بنود العقد: فيديو (مع الوجه الإعلامي) / تصميم / إعلان ممول
 const adCalc = it => { const cost = Number(it.usd||0)*Number(it.rate||0); const sale = cost*AD_MULT; return { cost, sale, profit: sale-cost }; };
-const designCalc = it => { const cost = Number(it.cost||0), sale = Number(it.sale||0); return { cost, sale, profit: (sale-cost)/2 }; };
+// التصاميم: حصة الشركة 80% أو 20% من القيمة. العقود القديمة (بدون نسبة) تبقى على حسابها: نصف الفرق بين البيع والتكلفة
+const DESIGN_SHARES = [80,20];
+const designCalc = it => { const cost = Number(it.cost||0), sale = Number(it.sale||0), share = Number(it.share||0); return share ? { cost:0, sale, profit: sale*share/100 } : { cost, sale, profit: (sale-cost)/2 }; };
 const normalizeItems = items => items.map(it => {
   const base = { id: it.id||uid(), type: it.type, done: Number(it.done||0) };
   if (it.type==="video") return { ...base, qty:Number(it.qty||0), amount:Number(it.amount||0), presenterAmount:Number(it.presenterAmount||0) };
-  if (it.type==="design") { const x = designCalc(it); return { ...base, qty:Number(it.qty||0), cost:x.cost, sale:x.sale, profit:x.profit }; }
+  if (it.type==="design") { const x = designCalc(it); return { ...base, qty:Number(it.qty||0), ...(it.share?{ share:Number(it.share) }:{}), cost:x.cost, sale:x.sale, profit:x.profit }; }
   const x = adCalc(it); return { ...base, usd:Number(it.usd||0), rate:Number(it.rate||0), cost:x.cost, sale:x.sale, profit:x.profit };
 });
 const newItem = type => type==="video" ? { id:uid(), type, qty:"", amount:"", presenterAmount:"" }
-  : type==="design" ? { id:uid(), type, qty:"", cost:"", sale:"" }
+  : type==="design" ? { id:uid(), type, qty:"", share:null, sale:"" }
   : { id:uid(), type, usd:"", rate:"" };
 // العقود القديمة (بدون بنود) تُعامل كعقد فيديو
 const getItems = c => (c.items && c.items.length) ? c.items
   : [{ id:"legacy", type:"video", qty:Number(c.videoCount||0), amount:Number(c.videoAmount||0), presenterAmount:Number(c.presenterAmount||0), done:Number(c.videoDone||0) }];
 const itemSale = it => it.type==="video" ? Number(it.amount||0)+Number(it.presenterAmount||0) : Number(it.sale||0);
-const itemRevenue = it => it.type==="video" ? Number(it.amount||0) : Number(it.sale||0);
+// ما يدخل التقارير: الوجه الإعلامي وباقي قيمة التصاميم خارجها، ويظهران في العقد فقط
+const itemRevenue = it => it.type==="video" ? Number(it.amount||0) : it.type==="design" ? Number(it.profit||0) : Number(it.sale||0);
 const itemProfit = it => (it.type==="design"||it.type==="ad") ? Number(it.profit||0) : 0;
 const contractCat = c => { const items = getItems(c); if (items.length>1) return "multi"; const t = items[0]?.type; return t==="design"?"design":t==="ad"?"ad":"video"; };
 const revenueOf = c => getItems(c).reduce((s,i)=>s+itemRevenue(i),0);
@@ -210,7 +219,7 @@ const paginate = (doc) => {
 // يعطي النافذة رابط التطبيق فيطبعه المتصفح أسفل الورقة. هكذا يبقى رابطها about:blank.
 const printHTML = async (html) => {
   const w = window.open("","_blank");
-  if (!w) { alert("المتصفح منع فتح نافذة الطباعة. اسمح بالنوافذ المنبثقة ثم حاول مرة أخرى."); return; }
+  if (!w) { alert("المتصفح منع فتح نافذة الطباعة. اسمح بالنوافذ المنبثقة ثم حاول مرة أخرى."); return false; }
   const doc = w.document;
   doc.documentElement.lang = "ar"; doc.documentElement.dir = "rtl";
   doc.documentElement.innerHTML = html;
@@ -221,9 +230,10 @@ const printHTML = async (html) => {
     ...[...doc.images].map(i => i.decode()),
   ];
   await Promise.all([wait(500), Promise.race([Promise.allSettled(ready), wait(5000)])]);
-  if (w.closed) return;
+  if (w.closed) return false;
   paginate(doc);
   w.focus(); w.print();
+  return true;
 };
 
 // ─── Icons ────────────────────────────────────────────────────────
@@ -327,7 +337,8 @@ function detectDuration(startDate, endDate) {
 }
 
 // ─── Build notifications (كل التنبيهات في مكان واحد) ───────────────
-function buildNotifications(contracts) {
+function buildNotifications(contracts, hide) {
+  const fmtN = (n,cur) => hide?"••••":fmt(n,cur);
   const notifs = [];
   const now = new Date();
   contracts.forEach(c => {
@@ -338,13 +349,13 @@ function buildNotifications(contracts) {
     if (!c.final50Paid && c.final50Date && pay(c).fin>0) {
       const d = daysDiff(c.final50Date);
       if (d !== null && d >= 0 && d <= 7) {
-        notifs.push({ cid:c.id, id:`pay2-${c.id}`, group:"payments", type:d<=2?"u":"w", msg:`الدفعة الثانية لـ ${c.clientName} ${inDays(d)} (${fmt(pay(c).fin,c.currency)})`, time:fmtDate(c.final50Date) });
+        notifs.push({ cid:c.id, id:`pay2-${c.id}`, group:"payments", type:d<=2?"u":"w", msg:`الدفعة الثانية لـ ${c.clientName} ${inDays(d)} (${fmtN(pay(c).fin,c.currency)})`, time:fmtDate(c.final50Date) });
       }
     }
     if (!c.deposit50Paid && c.deposit50Date) {
       const d = daysDiff(c.deposit50Date);
       if (d !== null && d <= 0) {
-        notifs.push({ cid:c.id, id:`pay1-${c.id}`, group:"payments", type:"u", msg:`الدفعة الأولى لـ ${c.clientName} لم تُستلم بعد (${fmt(pay(c).sign,c.currency)})`, time:fmtDate(c.deposit50Date) });
+        notifs.push({ cid:c.id, id:`pay1-${c.id}`, group:"payments", type:"u", msg:`الدفعة الأولى لـ ${c.clientName} لم تُستلم بعد (${fmtN(pay(c).sign,c.currency)})`, time:fmtDate(c.deposit50Date) });
       }
     }
     // دفعات قادمة بعد 7 أيام
@@ -352,7 +363,7 @@ function buildNotifications(contracts) {
       if (!open || !date) return;
       const d = daysDiff(date);
       if (d === null || d <= 7 || d > 30) return;
-      notifs.push({ cid:c.id, id:`up-${lbl}-${c.id}`, group:"payments", type:"i", msg:`${lbl} لـ ${c.clientName} ${inDays(d)} (${fmt(amt,c.currency)})`, time:fmtDate(date) });
+      notifs.push({ cid:c.id, id:`up-${lbl}-${c.id}`, group:"payments", type:"i", msg:`${lbl} لـ ${c.clientName} ${inDays(d)} (${fmtN(amt,c.currency)})`, time:fmtDate(date) });
     });
 
     // مواعيد
@@ -536,6 +547,37 @@ ${inc("includeSignature") ? `<div class="g2 sig">${sign("الطرف الأول",
 };
 
 // ─── عناصر الواجهة المشتركة ───────────────────────────────────────
+// إخفاء المبالغ يسري على كل الشاشات، ما عدا نموذج العقد والأوراق المطبوعة
+const Privacy = createContext({ hide:false, toggle:()=>{} });
+const useMoney = () => { const { hide } = useContext(Privacy); return (n,cur) => hide?"••••":fmt(n,cur); };
+const Sum = ({ m }) => { const money = useMoney(); return curList(m).map(([k,v])=><span key={k} className="sum"><bdi>{money(v,k)}</bdi></span>); };
+const EyeBtn = ({ children }) => { const { hide, toggle } = useContext(Privacy); return <button className="lbl" onClick={toggle} aria-label={hide?"إظهار المبالغ":"إخفاء المبالغ"}>{children}<Icon name={hide?"eye_off":"eye"} size={18}/></button>; };
+
+// النوافذ والصفحات: Esc يغلق الأعلى فقط، وTab يبقى داخلها، والتركيز يرجع لمكانه بعد الإغلاق
+const layers = [];
+function useLayer(onClose) {
+  const ref = useRef(null), close = useRef(onClose);
+  useEffect(()=>{ close.current = onClose; });
+  useEffect(()=>{
+    const el = ref.current, before = document.activeElement;
+    layers.push(el);
+    if (!el.contains(before)) el.focus({ preventScroll:true });
+    const onKey = e => {
+      if (layers.at(-1)!==el) return;
+      if (e.key==="Escape") { e.preventDefault(); e.stopImmediatePropagation(); close.current(); return; }
+      if (e.key!=="Tab") return;
+      const f = [...el.querySelectorAll("button,a[href],input,select,textarea")].filter(x=>!x.disabled&&x.offsetParent!==null);
+      if (!f.length) { e.preventDefault(); return; }
+      const a = document.activeElement, out = !el.contains(a)||a===el;
+      if (e.shiftKey && (out||a===f[0])) { e.preventDefault(); f.at(-1).focus(); }
+      else if (!e.shiftKey && (out||a===f.at(-1))) { e.preventDefault(); f[0].focus(); }
+    };
+    document.addEventListener("keydown",onKey);
+    return () => { document.removeEventListener("keydown",onKey); layers.splice(layers.lastIndexOf(el),1); if (before?.isConnected) before.focus({ preventScroll:true }); };
+  },[]);
+  return ref;
+}
+const Page = ({ onClose, children }) => <div className="page" ref={useLayer(onClose)} tabIndex={-1}>{children}</div>;
 const Avatar = ({ name }) => <span className="av" aria-hidden="true">{(name||"؟").trim().charAt(0)}</span>;
 const IcoBox = ({ name, tone="" }) => <span className={`av ${tone}`}><Icon name={name}/></span>;
 const StatusBadge = ({ c }) => isLate(c) ? <span className="badge red">متأخر</span> : <span className={`badge ${ST[c.status]}`}>{SL[c.status]}</span>;
@@ -545,10 +587,10 @@ const BackBtn = ({ onClick, icon="chevron_right", label="رجوع" }) => <button
 function TopBar({ start, title, end }) {
   return <header className="topbar"><div>{start}</div>{typeof title==="string"?<h1>{title}</h1>:title}<div>{end}</div></header>;
 }
-function Screen({ onRefresh, refreshing, children }) {
+function Screen({ onRefresh, refreshing, wide, children }) {
   const { pulling, progress, handlers } = usePullToRefresh(onRefresh||(()=>{}));
   return (
-    <main className="screen" {...(onRefresh?handlers:{})}>
+    <main className={`screen${wide?" wide":""}`} {...(onRefresh?handlers:{})}>
       {(pulling||refreshing) && <div className="ptr"><Icon name="refresh" size={16}/>{refreshing?"جارٍ التحديث...":progress>=1?"اترك للتحديث":"اسحب للتحديث"}</div>}
       {children}
     </main>
@@ -571,29 +613,35 @@ function Stepper({ value, total, onChange, label }) {
   );
 }
 function Sheet({ title, onClose, children }) {
+  const ref = useLayer(onClose);
   return (
     <div className="shade" onClick={e=>e.target===e.currentTarget&&onClose()}>
-      <div className="sheet" role="dialog" aria-modal="true" aria-label={title}>
+      <div className="sheet" ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title}>
         <div className="hd"><h2>{title}</h2><button className="round" onClick={onClose} aria-label="إغلاق"><Icon name="close" size={18}/></button></div>
         {children}
       </div>
     </div>
   );
 }
-function ConfirmDialog({ msg, onConfirm, onCancel, confirmLabel="تأكيد الحذف", icon="alert" }) {
+function ConfirmDialog({ msg, sub, onConfirm, onCancel, confirmLabel="تأكيد الحذف", cancelLabel="رجوع", icon="alert", tone="red" }) {
+  const [busy, setBusy] = useState(false);
+  const ref = useLayer(onCancel);
+  const run = async () => { if (busy) return; setBusy(true); await onConfirm(); setBusy(false); };
   return (
-    <div className="shade mid"><div className="sheet" role="alertdialog" aria-modal="true" aria-label={msg}>
-      <IcoBox name={icon} tone="red"/><b>{msg}</b>
-      <div className="btns"><button className="btn" onClick={onCancel}>رجوع</button><button className="btn danger" onClick={onConfirm}>{confirmLabel}</button></div>
+    <div className="shade mid"><div className="sheet" ref={ref} tabIndex={-1} role="alertdialog" aria-modal="true" aria-label={msg}>
+      <IcoBox name={icon} tone={tone}/><div><b>{msg}</b>{sub&&<div className="muted">{sub}</div>}</div>
+      <div className="btns"><button className="btn" onClick={onCancel}>{cancelLabel}</button><button className={`btn ${tone==="red"?"danger":"paid"}`} disabled={busy} onClick={run}>{confirmLabel}</button></div>
     </div></div>
   );
 }
+const LeaveDialog = ({ onStay, onLeave }) => <ConfirmDialog msg="الخروج بدون حفظ؟" sub="البيانات التي كتبتها ستضيع" confirmLabel="خروج بدون حفظ" cancelLabel="متابعة الكتابة" onCancel={onStay} onConfirm={onLeave}/>;
 const F = ({ label, wide, children }) => <label className={`f${wide?" wide":""}`}><span>{label}</span>{children}</label>;
 const Check = ({ on, onChange, children }) => <button type="button" className={`check${on?" on":""}`} role="checkbox" aria-checked={!!on} onClick={()=>onChange(!on)}><i><Icon name="check" size={16}/></i>{children}</button>;
 const CurrencySelect = ({ value, onChange }) => <select className="inp" value={value} onChange={e=>onChange(e.target.value)}>{Object.entries(CUR_NAMES).map(([k,l])=><option key={k} value={k}>{l}</option>)}</select>;
 const waLink = phone => { const n=(phone||"").replace(/\D/g,""); return n ? `https://wa.me/${n.startsWith("0")&&!n.startsWith("00")?"218"+n.slice(1):n.replace(/^00/,"")}` : null; };
 
-function ContractRow({ c, onClick, showClient=true, hide }) {
+function ContractRow({ c, onClick, showClient=true }) {
+  const money = useMoney();
   const s = statusText(c), vc = Number(c.videoCount||0);
   const d = isOpen(c)&&c.endDate ? daysDiff(c.endDate) : null;
   const cat = contractCat(c);
@@ -602,7 +650,7 @@ function ContractRow({ c, onClick, showClient=true, hide }) {
     <button className="row" onClick={onClick}>
       {showClient?<Avatar name={c.clientName}/>:<IcoBox name={cat==="multi"?"contracts":ITEM_ICO[cat]}/>}
       <span className="main"><b>{showClient?(c.clientName||"عميل"):KIND_SHORT[cat]}</b><small>{sub}</small></span>
-      <span className="end"><b>{hide?"••••":fmt(revenueOf(c),c.currency)}</b><small className={s.k}>{s.t}</small></span>
+      <span className="end"><b>{money(revenueOf(c),c.currency)}</b><small className={s.k}>{s.t}</small></span>
     </button>
   );
 }
@@ -612,7 +660,7 @@ const NOTIF_GROUPS = { payments:["الدفعات","wallet"], deadlines:["الم�
 function NotificationCenter({ notifications, onClose, onMarkAllRead, onDismiss, onOpen }) {
   const unread = notifications.some(n=>!n.read);
   return (
-    <div className="page">
+    <Page onClose={onClose}>
       <TopBar start={<BackBtn onClick={onClose}/>} title="التنبيهات" end={unread&&<button className="link" onClick={onMarkAllRead}>قراءة الكل</button>}/>
       <Screen>
         {notifications.length===0 && <Empty icon="bell" title="لا توجد تنبيهات" sub="كل شي تحت السيطرة"/>}
@@ -632,34 +680,40 @@ function NotificationCenter({ notifications, onClose, onMarkAllRead, onDismiss, 
           );
         })}
       </Screen>
-    </div>
+    </Page>
   );
 }
 
 // ─── الرئيسية ─────────────────────────────────────────────────────
-function Amount({ value, cur="LYD", hide }) {
+function Amount({ value, cur="LYD" }) {
+  const { hide } = useContext(Privacy);
   const [int, dec] = num(value).split(".");
-  return <div className="amt"><em>{CUR[cur]}</em><span>{hide?"••••••":<>{int}{dec&&<i>.{dec}</i>}</>}</span></div>;
+  return <div className="amt"><em>{CUR[cur]||cur}</em><span>{hide?"••••••":<>{int}{dec&&<i>.{dec}</i>}</>}</span></div>;
 }
-function Dashboard({ contracts, clients, goTo, onView, onRefresh, refreshing, onReport, hide, onHide }) {
+// الرقم الكبير لعملة واحدة، وباقي العملات تحته
+function Total({ m, animate }) {
+  const money = useMoney();
   const [loaded, setLoaded] = useState(false);
   useEffect(()=>{ const t=setTimeout(()=>setLoaded(true),100); return ()=>clearTimeout(t); },[]);
+  const [[cur,value],...rest] = curList(m);
+  const anim = useCountUp(value,900,loaded&&animate);
+  return <><Amount value={!animate||anim===value?value:Math.round(anim)} cur={cur}/>{rest.map(([k,v])=><p key={k} className="also"><bdi>{money(v,k)}</bdi></p>)}</>;
+}
+const collectedOf = contracts => sumCur(contracts,paidOf);
+const remainingOf = contracts => sumCur(contracts.filter(c=>c.status!=="cancelled"),c=>Math.max(0,totalOf(c)-paidOf(c)));
+
+function Dashboard({ contracts, clients, goTo, onView, onRefresh, refreshing, onReport }) {
+  const { hide } = useContext(Privacy);
   const [allTasks, setAllTasks] = useState(false);
-  const collected = contracts.reduce((s,c)=>s+paidOf(c),0);
-  const anim = useCountUp(collected,900,loaded);
-  const shown = anim===collected ? collected : Math.round(anim);
-  const remaining = contracts.filter(c=>c.status!=="cancelled").reduce((s,c)=>s+Math.max(0,totalOf(c)-paidOf(c)),0);
   const tasks = buildTasks(contracts);
   const n = s => contracts.filter(c=>c.status===s).length;
   const recent = [...contracts].sort((a,b)=>Number(b.id)-Number(a.id)).slice(0,4);
   return (
-    <Screen onRefresh={onRefresh} refreshing={refreshing}>
-      <section className="hero">
-        <button className="lbl" onClick={onHide} aria-label={hide?"إظهار المبالغ":"إخفاء المبالغ"}>إجمالي المحصّل<Icon name={hide?"eye_off":"eye"} size={18}/></button>
-        <Amount value={shown} hide={hide}/>
-      </section>
+    <Screen onRefresh={onRefresh} refreshing={refreshing} wide={contracts.length>0}>
+      <section className="hero"><EyeBtn>إجمالي المحصّل</EyeBtn><Total m={collectedOf(contracts)} animate/></section>
+      <div className={contracts.length>0?"cols home":"cols"}>
       <div>
-        <button className="strip" style={{ margin:"0 12px" }} onClick={()=>goTo("income_unpaid")}><span>باقي للتحصيل<Icon name="chevron_left" size={16}/></span><b>{hide?"••••":fmt(remaining)}</b></button>
+        <button className="strip" style={{ margin:"0 12px" }} onClick={()=>goTo("income_unpaid")}><span>باقي للتحصيل<Icon name="chevron_left" size={16}/></span><b><Sum m={remainingOf(contracts)}/></b></button>
         <div className="card acts">
           <button className="main" onClick={()=>goTo("contracts_new")}><i><Icon name="contract_plus" size={24}/></i>عقد جديد</button>
           <button onClick={()=>goTo("clients_new")}><i><Icon name="user_plus" size={22}/></i>عميل جديد</button>
@@ -669,7 +723,7 @@ function Dashboard({ contracts, clients, goTo, onView, onRefresh, refreshing, on
       </div>
 
       {contracts.length>0 && (
-        <section className="card list">
+        <section className="card list todo">
           <div className="hd"><h2>المطلوب منك</h2>{tasks.length>4&&<button className="link" onClick={()=>setAllTasks(p=>!p)}>{allTasks?"عرض أقل":`الكل (${tasks.length})`}</button>}</div>
           {tasks.length===0
             ? <div className="row"><IcoBox name="check" tone="green"/><span className="main"><b>لا شي مستعجل</b><small>لا توجد دفعات أو مواعيد خلال 7 أيام</small></span></div>
@@ -689,8 +743,9 @@ function Dashboard({ contracts, clients, goTo, onView, onRefresh, refreshing, on
       </section>
 
       {recent.length>0
-        ? <section className="card list"><div className="hd"><h2>آخر العقود</h2><button className="link" onClick={()=>goTo("contracts")}>عرض الكل</button></div>{recent.map(c=><ContractRow key={c.id} c={c} hide={hide} onClick={()=>onView(c)}/>)}</section>
+        ? <section className="card list"><div className="hd"><h2>آخر العقود</h2><button className="link" onClick={()=>goTo("contracts")}>عرض الكل</button></div>{recent.map(c=><ContractRow key={c.id} c={c} onClick={()=>onView(c)}/>)}</section>
         : <Empty icon="contracts" title="لا توجد عقود بعد" sub="أضف أول عقد لبدء تتبع عملك" cta="إضافة عقد" onAdd={()=>goTo("contracts_new")}/>}
+      </div>
     </Screen>
   );
 }
@@ -708,7 +763,7 @@ function ContractsScreen({ contracts, onAdd, onView, onRefresh, refreshing, filt
       <div className="tools"><SearchBox value={search} onChange={setSearch} placeholder="بحث بالاسم أو الهاتف"/><button className="btn main" onClick={onAdd}><Icon name="plus" size={18}/>جديد</button></div>
       <div>
         <div className="chips">{CONTRACT_FILTERS.map(([k,l])=>{ const n=base.filter(c=>matchFilter(c,k)).length; return <button key={k} className={`chip${filter===k?" on":""}`} onClick={()=>setFilter(k)}>{l}{n>0&&<span>{n}</span>}</button>; })}</div>
-        <div className="chips thin">{[["all","كل الأنواع"],["video","فيديوهات"],["design","تصاميم"],["ad","إعلانات"],["multi","متعدد"]].map(([k,l])=><button key={k} className={`chip${kind===k?" on":""}`} onClick={()=>setKind(k)}>{l}</button>)}</div>
+        <div className="hd sortbar"><span className="muted">{list.length?count(list.length,"contract"):"لا عقود"}</span><select className="inp pick" aria-label="نوع العقد" value={kind} onChange={e=>setKind(e.target.value)}>{[["all","كل الأنواع"],["video","فيديوهات"],["design","تصاميم"],["ad","إعلانات"],["multi","متعدد"]].map(([k,l])=><option key={k} value={k}>{l}</option>)}</select></div>
       </div>
       {list.length>0
         ? <section className="card list">{list.map(c=><ContractRow key={c.id} c={c} onClick={()=>onView(c)}/>)}</section>
@@ -724,20 +779,20 @@ function Timeline({ events }) {
   return <>{events.map((e,i)=><div key={i} className={`tl ${e.tone||""}`}>{e.label}<small>{fmtDate(e.date)}</small></div>)}</>;
 }
 function ContractPage({ c, onClose, onEdit, onDelete, onCancel, onToggle, onVideoUpdate, onItemDone, onPdfExported, onGoIdeas, companyProfile, pdfOptions }) {
+  const money = useMoney();
   const [menu, setMenu] = useState(false);
   const items = getItems(c), p = pay(c), cur = c.currency||"LYD", parts = payParts(c);
   const profit = items.reduce((s,i)=>s+itemProfit(i),0);
   const vc = Number(c.videoCount||0), vd = Number(c.videoDone||0), left = videosLeft(c);
   const wa = waLink(c.clientPhone);
-  const exportPDF = () => {
-    printHTML(buildContractHTML(c, companyProfile||{}, pdfOptions||{}, window.location.origin));
-    onPdfExported(c.id);
+  const exportPDF = async () => {
+    if (await printHTML(buildContractHTML(c, companyProfile||{}, pdfOptions||{}, window.location.origin))) onPdfExported(c.id);
   };
   const act = fn => () => { setMenu(false); fn(); };
   return (
-    <div className="page">
+    <Page onClose={onClose}>
       <TopBar start={<BackBtn onClick={onClose}/>} title="تفاصيل العقد" end={<button className="round" onClick={()=>setMenu(true)} aria-label="المزيد"><Icon name="more"/></button>}/>
-      <Screen>
+      <Screen wide>
         <section className="hero">
           <div className="lbl">{c.clientName}<StatusBadge c={c}/></div>
           <Amount value={p.total} cur={cur}/>
@@ -750,12 +805,13 @@ function ContractPage({ c, onClose, onEdit, onDelete, onCancel, onToggle, onVide
           <button disabled={!c.clientId} onClick={()=>onGoIdeas(c.clientId)}><i><Icon name="bulb" size={24}/></i>الأفكار</button>
         </div>
 
+        <div className="cols two">
         <section className="card list">
           <div className="hd"><h2>الدفع</h2></div>
           {parts.map(b=>{ const tone=!b.paid&&b.days!==null&&isOpen(c)?(b.days<0?"red":b.days<=7?"amber":""):""; return (
             <div key={b.field} className="row">
-              <span className="main wrap"><b>{b.label} · {fmt(b.amt,cur)}</b><small className={tone}>{b.date?`${fmtDate(b.date)}${!b.paid&&b.days!==null?` · ${inDays(b.days)}`:""}`:"بدون موعد"}</small></span>
-              <button className={`btn sm${b.paid?" paid":""}`} aria-pressed={b.paid} onClick={()=>{ haptic("medium"); onToggle(c.id,b.field); }}>{b.paid?<><Icon name="check" size={16}/>مدفوعة</>:"تم الاستلام"}</button>
+              <span className="main wrap"><b>{b.label} · {money(b.amt,cur)}</b><small className={tone}>{b.date?`${fmtDate(b.date)}${!b.paid&&b.days!==null?` · ${inDays(b.days)}`:""}`:"بدون موعد"}</small></span>
+              <button className={`btn sm${b.paid?" paid":""}`} aria-pressed={b.paid} onClick={()=>{ haptic("medium"); onToggle(c.id,b.field); }}>{b.paid?<><Icon name="check" size={16}/>مدفوعة</>:"تسجيل الاستلام"}</button>
             </div>
           ); })}
         </section>
@@ -774,16 +830,17 @@ function ContractPage({ c, onClose, onEdit, onDelete, onCancel, onToggle, onVide
               <IcoBox name={ITEM_ICO[it.type]}/>
               <span className="main wrap">
                 <b>{it.type==="video"?count(Number(it.qty||0),"video"):it.type==="design"?count(Number(it.qty||0),"design"):`إعلان ممول · ${num(it.usd)} $`}</b>
-                <small>{[fmt(itemSale(it),cur), Number(it.presenterAmount)>0?`منها للوجه الإعلامي ${fmt(it.presenterAmount,cur)}`:null, itemProfit(it)>0?`مكسب الشركة ${fmt(itemProfit(it),cur)}`:null].filter(Boolean).join(" · ")}</small>
+                <small>{[money(itemSale(it),cur), Number(it.presenterAmount)>0?`منها للوجه الإعلامي ${money(it.presenterAmount,cur)}`:null, itemProfit(it)>0?`${it.share?`حصة الشركة ${it.share}%:`:"مكسب الشركة"} ${money(itemProfit(it),cur)}`:null].filter(Boolean).join(" · ")}</small>
               </span>
               {it.type==="design"&&<Stepper label="التصاميم المنفذة" value={Number(it.done||0)} total={Number(it.qty||0)} onChange={v=>onItemDone(c.id,it.id,v)}/>}
             </div>
           ))}
-          {profit>0&&<div className="kv total"><span>مكسب الشركة (داخلي)</span><b>{fmt(profit,cur)}</b></div>}
+          {profit>0&&<div className="kv total"><span>مكسب الشركة (داخلي)</span><b>{money(profit,cur)}</b></div>}
         </section>
 
         {c.notes&&<section className="card stack"><h2 style={{ fontSize:"var(--fs-l)" }}>ملاحظات</h2><div style={{ whiteSpace:"pre-wrap" }}>{c.notes}</div></section>}
         {c.statusHistory?.length>0&&<section className="card stack"><h2 style={{ fontSize:"var(--fs-l)" }}>سجل الحالات</h2><div><Timeline events={c.statusHistory.map(h=>({ label:SL[h.status]||h.status, date:h.date, tone:ST[h.status] }))}/></div></section>}
+        </div>
       </Screen>
       {menu&&(
         <Sheet title="خيارات العقد" onClose={()=>setMenu(false)}>
@@ -794,7 +851,7 @@ function ContractPage({ c, onClose, onEdit, onDelete, onCancel, onToggle, onVide
           </div>
         </Sheet>
       )}
-    </div>
+    </Page>
   );
 }
 
@@ -836,28 +893,34 @@ function PackagePicker({ onPick }) {
   );
 }
 
-function ClientPicker({ clients, onPick, onClose }) {
+function ClientPicker({ clients, onPick, onNew, onClose }) {
   const [q, setQ] = useState("");
   const list = clients.filter(c=>!q||c.name.includes(q)||c.phone?.includes(q));
   return (
     <Sheet title="اختر العميل" onClose={onClose}>
       <SearchBox value={q} onChange={setQ} placeholder="بحث بالاسم أو الهاتف"/>
+      <button className="btn full" onClick={()=>onNew(q.trim())}><Icon name="user_plus" size={18}/>عميل جديد</button>
       <div>
-        {list.length===0&&<Empty icon="clients" title="لا توجد نتائج" sub={clients.length===0?"أضف العميل أولاً من شاشة العملاء":null}/>}
+        {list.length===0&&<Empty icon="clients" title="لا توجد نتائج" sub="أضفه من زر «عميل جديد»"/>}
         {list.map(c=><button key={c.id} className="row" onClick={()=>onPick(c)}><Avatar name={c.name}/><span className="main"><b>{c.name}</b>{c.phone&&<small>{c.phone}</small>}</span></button>)}
       </div>
     </Sheet>
   );
 }
 
-function ContractForm({ contract, clients, onClose, onSave, defaultCurrency }) {
+function ContractForm({ contract, clients, onClose, onSave, onSaveClient, defaultCurrency }) {
   const [f, setF] = useState(contract
     ? { ...contract, items:getItems(contract).map(it=>({...it})),
         deposit50Date:contract.deposit50Date||(contract.endDate?contract.startDate:""), final50Date:contract.final50Date||contract.endDate||"" }
     : { ...EC, currency:defaultCurrency||"LYD" });
   const [step, setStep] = useState(0);
   const [dur, setDur] = useState(contract ? detectDuration(contract.startDate, contract.endDate) : null);
+  const [initial] = useState(()=>JSON.stringify(f));
   const [picker, setPicker] = useState(false);
+  const [newClient, setNewClient] = useState(null);
+  const [leaving, setLeaving] = useState(false);
+  const askClose = () => JSON.stringify(f)!==initial ? setLeaving(true) : onClose();
+  const pick = c => { setErr(""); setF(p=>({...p,clientId:c.id,clientName:c.name,clientPhone:c.phone||"",clientAddress:c.address||""})); setPicker(false); setNewClient(null); };
   const [err, setErr] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -881,13 +944,23 @@ function ContractForm({ contract, clients, onClose, onSave, defaultCurrency }) {
   const dPay = pay({ ...f, items:dItems });
   const money = n => fmt(n,f.currency);
 
+  const checkItem = it => {
+    const no = v => !(Number(v)>0);
+    if (it.type==="video") return no(it.qty)?"اكتب عدد الفيديوهات":no(it.amount)?"اكتب قيمة الفيديوهات":"";
+    if (it.type==="design") return no(it.qty)?"اكتب عدد التصاميم":!it.share&&it.cost===undefined?"اختر حصة الشركة من التصاميم":no(it.sale)?"اكتب قيمة التصاميم":"";
+    return no(it.usd)?"اكتب قيمة الإعلان بالدولار":no(it.rate)?"اكتب سعر الدولار في السوق":"";
+  };
+  const checks = [
+    () => !f.clientName?"اختر العميل أولاً":!f.items.length?"أضف بنداً واحداً على الأقل":f.items.map(checkItem).find(Boolean)||"",
+    () => dur&&!f.startDate?"اختر تاريخ البدء":dur===null&&!f.endDate&&!contract?"اختر مدة العقد، أو «بدون مدة»":"",
+  ];
+  // لا ننتقل لخطوة قبل أن تكتمل كل الخطوات التي قبلها
   const go = n => {
-    if (n>0 && !f.clientName) { setErr("اختر العميل أولاً"); setStep(0); return; }
-    if (n>0 && !f.items.length) { setErr("أضف بنداً واحداً على الأقل"); setStep(0); return; }
-    setErr(""); setStep(n);
+    for (let i=0;i<n;i++) { const e=checks[i](); if (e) { setErr(e); setStep(i); return false; } }
+    setErr(""); setStep(n); return true;
   };
   const save = async () => {
-    if (saving) return;
+    if (saving || !go(2)) return;
     const items = normalizeItems(f.items), vid = items.filter(i=>i.type==="video");
     const kind = items.length>1 ? "multi" : items[0].type;
     setSaving(true);
@@ -905,8 +978,8 @@ function ContractForm({ contract, clients, onClose, onSave, defaultCurrency }) {
   const adders = [["video","فيديوهات"],["design","تصاميم"],["ad","إعلان ممول"]].filter(([t])=>!(t==="video"&&hasVideo));
 
   return (
-    <div className="page">
-      <TopBar start={<BackBtn onClick={step>0?()=>setStep(step-1):onClose}/>} title={contract?"تعديل العقد":"عقد جديد"} end={step>0&&<BackBtn icon="close" label="إغلاق" onClick={onClose}/>}/>
+    <Page onClose={askClose}>
+      <TopBar start={<BackBtn onClick={step>0?()=>{ setErr(""); setStep(step-1); }:askClose}/>} title={contract?"تعديل العقد":"عقد جديد"} end={step>0&&<BackBtn icon="close" label="إغلاق" onClick={askClose}/>}/>
       <main className="screen" key={step}>
         <nav className="steps" aria-label="خطوات العقد">{FORM_STEPS.map((l,i)=><button key={l} className={i===step?"on":i<step?"past":""} aria-current={i===step?"step":undefined} onClick={()=>go(i)}>{l}</button>)}</nav>
 
@@ -929,11 +1002,11 @@ function ContractForm({ contract, clients, onClose, onSave, defaultCurrency }) {
               </>}
               {it.type==="design"&&<>
                 <div className="grid">
-                  <NumF wide label="عدد التصاميم" value={it.qty} onChange={v=>setItem(i,{qty:v})}/>
-                  <NumF label="التكلفة" value={it.cost} onChange={v=>setItem(i,{cost:v})}/>
-                  <NumF label="سعر البيع" value={it.sale} onChange={v=>setItem(i,{sale:v})}/>
+                  <div className="f wide"><span>حصة الشركة</span><div className="seg">{DESIGN_SHARES.map(p=><button key={p} type="button" className={it.share===p?"on":""} aria-pressed={it.share===p} onClick={()=>{ setErr(""); setItem(i,{share:p}); }}>{p}% للشركة</button>)}</div></div>
+                  <NumF label="عدد التصاميم" value={it.qty} onChange={v=>setItem(i,{qty:v})}/>
+                  <NumF label="قيمة التصاميم" value={it.sale} onChange={v=>setItem(i,{sale:v})}/>
                 </div>
-                <div className="kv"><span>مكسب الشركة</span><b>{money(designCalc(it).profit)}</b></div>
+                {(it.share||it.cost!==undefined)&&<div><div className="kv"><span>{it.share?`للشركة (${it.share}%)`:"مكسب الشركة (بالحساب القديم)"}</span><b>{money(designCalc(it).profit)}</b></div>{it.share&&<div className="kv"><span>الباقي، لا يدخل التقارير</span><b>{money(designCalc(it).sale-designCalc(it).profit)}</b></div>}</div>}
               </>}
               {it.type==="ad"&&<>
                 <div className="grid">
@@ -999,8 +1072,10 @@ function ContractForm({ contract, clients, onClose, onSave, defaultCurrency }) {
         {err&&<div className="err" role="alert" style={{ paddingBottom:8 }}>{err}</div>}
         {step<2 ? <button className="btn main full" onClick={()=>go(step+1)}>التالي{total>0?` · ${money(total)}`:""}</button> : <button className="btn main full" disabled={saving} onClick={save}>{saving?"جارٍ الحفظ...":"حفظ العقد"}</button>}
       </div>
-      {picker&&<ClientPicker clients={clients} onClose={()=>setPicker(false)} onPick={c=>{ setErr(""); setF(p=>({...p,clientId:c.id,clientName:c.name,clientPhone:c.phone||"",clientAddress:c.address||""})); setPicker(false); }}/>}
-    </div>
+      {picker&&<ClientPicker clients={clients} onClose={()=>setPicker(false)} onPick={pick} onNew={name=>setNewClient({ name:/^[\d+\s]*$/.test(name)?"":name, phone:/^[\d+\s]+$/.test(name)?name:"", address:"", notes:"" })}/>}
+      {newClient&&<ClientForm client={newClient} onClose={()=>setNewClient(null)} onSave={async c=>{ const saved=await onSaveClient(c); if (saved) pick(saved); }}/>}
+      {leaving&&<LeaveDialog onStay={()=>setLeaving(false)} onLeave={onClose}/>}
+    </Page>
   );
 }
 
@@ -1008,17 +1083,26 @@ function ContractForm({ contract, clients, onClose, onSave, defaultCurrency }) {
 function ClientForm({ client, onClose, onSave }) {
   const [f, setF] = useState(client?{...client}:{ name:"",phone:"",address:"",notes:"" });
   const [err, setErr] = useState("");
+  const [initial] = useState(()=>JSON.stringify(f));
+  const [saving, setSaving] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const s = (k,v) => setF(p=>({...p,[k]:v}));
-  return (
-    <Sheet title={client?"تعديل العميل":"عميل جديد"} onClose={onClose}>
+  const save = async () => {
+    if (saving) return;
+    if (!f.name.trim()) { setErr("اكتب اسم العميل"); return; }
+    setSaving(true); await onSave({...f,id:f.id||null}); setSaving(false);
+  };
+  return (<>
+    <Sheet title={client?.id?"تعديل العميل":"عميل جديد"} onClose={()=>JSON.stringify(f)!==initial?setLeaving(true):onClose()}>
       <F label="اسم العميل"><input className="inp" value={f.name} onChange={e=>s("name",e.target.value)}/></F>
       <F label="رقم الهاتف"><input className="inp" type="tel" inputMode="tel" value={f.phone} onChange={e=>s("phone",e.target.value)} placeholder="09..."/></F>
       <F label="العنوان"><input className="inp" value={f.address} onChange={e=>s("address",e.target.value)}/></F>
       <F label="ملاحظات"><textarea className="inp" value={f.notes} onChange={e=>s("notes",e.target.value)}/></F>
       {err&&<div className="err" role="alert">{err}</div>}
-      <button className="btn main full" onClick={()=>{ if(!f.name.trim()){ setErr("اكتب اسم العميل"); return; } onSave({...f,id:f.id||null}); }}>حفظ</button>
+      <button className="btn main full" disabled={saving} onClick={save}>{saving?"جارٍ الحفظ...":"حفظ"}</button>
     </Sheet>
-  );
+    {leaving&&<LeaveDialog onStay={()=>setLeaving(false)} onLeave={onClose}/>}
+  </>);
 }
 
 // ─── البحث ────────────────────────────────────────────────────────
@@ -1030,7 +1114,7 @@ function GlobalSearch({ contracts, clients, onClose, onViewContract, onViewClien
   const cls = t ? clients.filter(c=>c.name.includes(t)||c.phone?.includes(t)).slice(0,6) : [];
   const cts = t ? contracts.filter(c=>c.clientName.includes(t)||c.clientPhone?.includes(t)).slice(0,8) : [];
   return (
-    <div className="page">
+    <Page onClose={onClose}>
       <TopBar start={<BackBtn onClick={onClose}/>} title="البحث"/>
       <Screen>
         <div className="tools"><SearchBox inputRef={inp} value={q} onChange={setQ} placeholder="اسم عميل أو رقم هاتف"/></div>
@@ -1038,7 +1122,7 @@ function GlobalSearch({ contracts, clients, onClose, onViewContract, onViewClien
         {cls.length>0&&<section className="card list"><div className="hd"><h2>العملاء</h2></div>{cls.map(c=><button key={c.id} className="row" onClick={()=>onViewClient(c.id)}><Avatar name={c.name}/><span className="main"><b>{c.name}</b><small>{c.phone}</small></span><Icon name="chevron_left" size={18}/></button>)}</section>}
         {cts.length>0&&<section className="card list"><div className="hd"><h2>العقود</h2></div>{cts.map(c=><ContractRow key={c.id} c={c} onClick={()=>onViewContract(c)}/>)}</section>}
       </Screen>
-    </div>
+    </Page>
   );
 }
 
@@ -1053,12 +1137,12 @@ function ClientsScreen({ clients, contracts, onAdd, onView, onRefresh, refreshin
         ? (clients.length===0?<Empty icon="clients" title="لا يوجد عملاء بعد" sub="أضف أول عميل لتبدأ" cta="إضافة عميل" onAdd={onAdd}/>:<Empty icon="search" title="لا توجد نتائج" sub="جرّب كلمة أخرى"/>)
         : <section className="card list">{list.map(cl=>{
           const cc = contracts.filter(c=>c.clientId===cl.id).sort((a,b)=>Number(b.id)-Number(a.id));
-          const ltv = cc.reduce((s,c)=>s+revenueOf(c),0), st = cc[0]&&statusText(cc[0]);
+          const ltv = sumCur(cc,revenueOf), st = cc[0]&&statusText(cc[0]);
           return (
             <button key={cl.id} className="row" onClick={()=>onView(cl.id)}>
               <Avatar name={cl.name}/>
               <span className="main"><b>{cl.name}</b><small>{cl.phone||"بدون رقم"}</small></span>
-              <span className="end"><b>{cc.length?fmt(ltv):"—"}</b><small className={cc.length===1?st.k:""}>{cc.length===1?st.t:cc.length?count(cc.length,"contract"):"لا عقود"}</small></span>
+              <span className="end"><b>{cc.length?<Sum m={ltv}/>:"—"}</b><small className={cc.length===1?st.k:""}>{cc.length===1?st.t:cc.length?count(cc.length,"contract"):"لا عقود"}</small></span>
             </button>
           );
         })}</section>}
@@ -1071,15 +1155,15 @@ function ClientPage({ cl, clients, contracts, ideas, initialTab, onClose, onGo, 
   const [menu, setMenu] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const cc = contracts.filter(c=>c.clientId===cl.id).sort((a,b)=>Number(b.id)-Number(a.id));
-  const ltv = cc.reduce((s,c)=>s+revenueOf(c),0);
+  const money = useMoney(), ltv = sumCur(cc,revenueOf);
   const wa = waLink(cl.phone);
   const events = cc.flatMap(c=>[
     ...(c.statusHistory||[]).map(h=>({ date:h.date, label:`العقد: ${SL[h.status]||h.status}`, tone:ST[h.status] })),
-    ...payParts(c).filter(p=>p.paid).map(p=>({ date:p.date||c.startDate, label:`استلام ${p.label} · ${fmt(p.amt,c.currency)}`, tone:"green" })),
+    ...payParts(c).filter(p=>p.paid).map(p=>({ date:p.date||c.startDate, label:`استلام ${p.label} · ${money(p.amt,c.currency)}`, tone:"green" })),
   ]).sort((a,b)=>new Date(b.date||0)-new Date(a.date||0)).slice(0,12);
   const i = clients.findIndex(c=>c.id===cl.id), prev = clients[i-1], next = clients[i+1];
   return (
-    <div className="page">
+    <Page onClose={onClose}>
       <TopBar start={<BackBtn onClick={onClose}/>} title="العميل" end={<button className="round" onClick={()=>setMenu(true)} aria-label="المزيد"><Icon name="more"/></button>}/>
       <Screen onRefresh={ideaProps.onRefresh}>
         <section className="card stack">
@@ -1088,7 +1172,7 @@ function ClientPage({ cl, clients, contracts, ideas, initialTab, onClose, onGo, 
           <div className="btns"><button className="btn sm" disabled={!wa} onClick={()=>window.open(wa,"_blank")}><Icon name="whatsapp" size={18}/>واتساب</button><button className="btn sm" onClick={()=>onEdit(cl)}><Icon name="edit" size={18}/>تعديل</button></div>
         </section>
         <section className="card nums three">
-          <div><b>{cc.length}</b><small>العقود</small></div><div><b>{cc.filter(c=>c.status==="active").length}</b><small>جارية</small></div><div><b>{num(ltv)}</b><small>الإجمالي ({CUR.LYD})</small></div>
+          <div><b>{cc.length}</b><small>العقود</small></div><div><b>{cc.filter(c=>c.status==="active").length}</b><small>جارية</small></div><div><b className={curList(ltv).length>1?"tight":""}><Sum m={ltv}/></b><small>الإجمالي</small></div>
         </section>
         <div className="seg">{[["contracts","العقود"],["ideas","الأفكار"],["log","السجل"]].map(([k,l])=><button key={k} className={tab===k?"on":""} onClick={()=>setTab(k)}>{l}</button>)}</div>
         {tab==="contracts"&&(cc.length?<section className="card list">{cc.map(c=><ContractRow key={c.id} c={c} showClient={false} onClick={()=>onViewContract(c)}/>)}</section>:<Empty icon="contracts" title="لا توجد عقود" sub="لم يُضف أي عقد لهذا العميل بعد"/>)}
@@ -1097,8 +1181,8 @@ function ClientPage({ cl, clients, contracts, ideas, initialTab, onClose, onGo, 
         {tab==="contracts"&&(prev||next)&&<div className="btns"><button className="btn sm" disabled={!prev} onClick={()=>onGo(prev.id)}><Icon name="chevron_right" size={16}/>العميل السابق</button><button className="btn sm" disabled={!next} onClick={()=>onGo(next.id)}>العميل التالي<Icon name="chevron_left" size={16}/></button></div>}
       </Screen>
       {menu&&<Sheet title="خيارات العميل" onClose={()=>setMenu(false)}><button className="menu-item t-red" onClick={()=>{ setMenu(false); setConfirmDel(true); }}><Icon name="trash"/>حذف العميل</button></Sheet>}
-      {confirmDel&&<ConfirmDialog msg={`حذف ${cl.name} وأفكاره نهائياً؟`} onCancel={()=>setConfirmDel(false)} onConfirm={()=>{ onDelete(cl.id); onClose(); }}/>}
-    </div>
+      {confirmDel&&<ConfirmDialog msg={`حذف ${cl.name} وأفكاره نهائياً؟`} onCancel={()=>setConfirmDel(false)} onConfirm={async()=>{ const ok=await onDelete(cl.id); setConfirmDel(false); if (ok) onClose(); }}/>}
+    </Page>
   );
 }
 
@@ -1115,13 +1199,19 @@ function IdeaCard({ idea, canCount, busy, onChange, onToggleDone, onDelete }) {
   const [title, setTitle] = useState(idea.title || "");
   const [script, setScript] = useState(idea.script || "");
   const [saved, setSaved] = useState(false);
+  const [failed, setFailed] = useState(false);
   const dirty = title !== (idea.title || "") || script !== (idea.script || "");
+  const flush = async () => {
+    if (!dirty) return;
+    const ok = await onChange({ title, script });
+    setFailed(!ok);
+    if (ok) { setSaved(true); setTimeout(()=>setSaved(false), 1500); }
+  };
   useEffect(() => {
     if (!dirty) return;
-    const t = setTimeout(() => { onChange({ title, script }); setSaved(true); setTimeout(()=>setSaved(false), 1500); }, 800);
+    const t = setTimeout(flush, 800);
     return () => clearTimeout(t);
   }, [title, script]);
-  const flush = () => { if (dirty) onChange({ title, script }); };
   return (
     <section className="card list">
       <button className="row" aria-expanded={open} onClick={()=>{ if (open) flush(); setOpen(p=>!p); }}>
@@ -1133,7 +1223,8 @@ function IdeaCard({ idea, canCount, busy, onChange, onToggleDone, onDelete }) {
         <div className="stack" style={{ padding:"4px 0 12px" }}>
           <F label="عنوان الفكرة"><input className="inp" value={title} onChange={e=>setTitle(e.target.value)} onBlur={flush}/></F>
           <F label="السكريبت"><textarea className="inp" style={{ minHeight:180 }} value={script} onChange={e=>setScript(e.target.value)} onBlur={flush} placeholder="اكتب السكريبت هنا..."/></F>
-          <small className={dirty?"muted":"t-green"} style={{ minHeight:20 }} aria-live="polite">{dirty?"جارٍ الحفظ...":saved?"تم الحفظ":""}</small>
+          <small className={dirty?(failed?"t-red":"muted"):"t-green"} style={{ minHeight:20 }} aria-live="polite">{dirty?(failed?"لم يُحفظ التعديل":"جارٍ الحفظ..."):saved?"تم الحفظ":""}</small>
+          {dirty&&failed&&<button className="btn sm" onClick={flush}>إعادة الحفظ</button>}
           {!idea.done&&!canCount&&<small className="t-amber">لا يوجد عقد جارٍ، أو اكتملت فيديوهات العقد</small>}
           <div className="btns"><button className={`btn${idea.done?"":" main"}`} onClick={onToggleDone} disabled={busy||(!idea.done&&!canCount)}>{idea.done?"تراجع عن التنفيذ":"تم التنفيذ"}</button><button className="btn danger" onClick={onDelete}>حذف</button></div>
         </div>
@@ -1152,20 +1243,18 @@ function IdeasPanel({ cl, contracts, ideas, onAddIdea, onUpdateIdea, onDeleteIde
   const list = ideas.filter(i=>i.clientId===cl.id).sort((a,b)=>Number(a.done)-Number(b.done));
   const doneN = list.filter(i=>i.done).length;
 
-  const add = async () => { const t=newTitle.trim(); if(!t) return; haptic("light"); setNewTitle(""); await onAddIdea(cl.id,t); };
+  const add = async () => { const t=newTitle.trim(); if(!t) return; haptic("light"); if (await onAddIdea(cl.id,t)) setNewTitle(""); };
   const toggleDone = async idea => {
     if (busy) return;
     setBusy(true);
     if (!idea.done) {
       if (canCount) {
         haptic("medium");
-        await onVideoUpdate(ct.id, vd+1);
-        await onUpdateIdea(idea.id, { done:true, doneAt:new Date().toISOString(), contractId:ct.id });
+        if (await onVideoUpdate(ct.id, vd+1)) await onUpdateIdea(idea.id, { done:true, doneAt:new Date().toISOString(), contractId:ct.id });
       }
     } else {
       const from = contracts.find(c=>c.id===idea.contractId) || ct;
-      if (from) await onVideoUpdate(from.id, Math.max(0, Number(from.videoDone||0)-1));
-      await onUpdateIdea(idea.id, { done:false, doneAt:null, contractId:null });
+      if (!from || await onVideoUpdate(from.id, Math.max(0, Number(from.videoDone||0)-1))) await onUpdateIdea(idea.id, { done:false, doneAt:null, contractId:null });
     }
     setBusy(false);
   };
@@ -1186,7 +1275,7 @@ function IdeasPanel({ cl, contracts, ideas, onAddIdea, onUpdateIdea, onDeleteIde
 function IdeasPage({ clients, contracts, ideas, onClose, onOpen }) {
   const list = clients.filter(c=>contracts.some(ct=>ct.clientId===c.id&&isOpen(ct)));
   return (
-    <div className="page">
+    <Page onClose={onClose}>
       <TopBar start={<BackBtn onClick={onClose}/>} title="الأفكار"/>
       <Screen>
         {list.length===0?<Empty icon="bulb" title="لا يوجد عملاء بعقود جارية" sub="الأفكار تظهر هنا لما يكون للعميل عقد جارٍ"/>:
@@ -1196,58 +1285,60 @@ function IdeasPage({ clients, contracts, ideas, onClose, onOpen }) {
           return <button key={c.id} className="row" onClick={()=>onOpen(c.id)}><Avatar name={c.name}/><span className="main"><b>{c.name}</b><small>{own.length===0?"لا توجد أفكار بعد":left===0?"كل الأفكار منفذة":`باقي ${count(left,"idea")}`}</small></span><span className="end">{vc>0&&<><b dir="ltr">{ct.videoDone||0}/{vc}</b><small>فيديو</small></>}</span></button>;
         })}</section>}
       </Screen>
-    </div>
+    </Page>
   );
 }
 
 // ─── الدخل ────────────────────────────────────────────────────────
 function exportReport(contracts) {
-  const collected = contracts.reduce((s,c)=>s+paidOf(c),0);
-  const pend = contracts.filter(c=>c.status!=="cancelled").reduce((s,c)=>s+Math.max(0,totalOf(c)-paidOf(c)),0);
+  const all = m => curList(m).map(([k,v])=>`<bdi>${fmt(v,k)}</bdi>`).join(" + ");
   const rows = contracts.map(c=>`<tr><td>${esc(KIND_LBL[contractCat(c)])}</td><td>${esc(c.clientName)}</td><td>${fmt(totalOf(c),c.currency)}</td><td>${fmt(paidOf(c),c.currency)}</td><td>${SL[c.status]}</td><td>${fmtDate(c.startDate)}</td></tr>`).join("");
-  printHTML(`<head><meta charset="UTF-8"/><title>تقرير مالي — فارق</title><style>${tajawalFaces(window.location.origin)}@page{margin:0}body{margin:0;font-family:'Tajawal',sans-serif;direction:rtl;color:#111;padding:32px;}table{width:100%;border-collapse:collapse;font-size:14px;color:inherit;}tr{break-inside:avoid;}.sp td{border:0;height:28px;padding:0;}th,td{border:1px solid #e6c4c2;padding:8px 12px;text-align:right;}th{background:#b5524f;color:#fff;font-weight:700;}h2{margin-bottom:4px;color:#b5524f;}p{color:#666;font-size:13px;}</style></head><body><h2>تقرير مالي — شركة فارق للإنتاج</h2><p>تاريخ التصدير: ${new Date().toLocaleDateString("ar-LY")}</p><p>إجمالي المحصّل: ${fmt(collected)} | غير محصّل: ${fmt(pend)}</p><table><thead><tr class="sp"><td colspan="6"></td></tr><tr><th>النوع</th><th>العميل</th><th>إجمالي العقد</th><th>المحصّل</th><th>الحالة</th><th>تاريخ البدء</th></tr></thead><tbody>${rows}</tbody><tfoot><tr class="sp"><td colspan="6"></td></tr></tfoot></table></body>`);
+  printHTML(`<head><meta charset="UTF-8"/><title>تقرير مالي — فارق</title><style>${tajawalFaces(window.location.origin)}@page{margin:0}body{margin:0;font-family:'Tajawal',sans-serif;direction:rtl;color:#111;padding:32px;}table{width:100%;border-collapse:collapse;font-size:14px;color:inherit;}tr{break-inside:avoid;}.sp td{border:0;height:28px;padding:0;}th,td{border:1px solid #e6c4c2;padding:8px 12px;text-align:right;}th{background:#b5524f;color:#fff;font-weight:700;}h2{margin-bottom:4px;color:#b5524f;}p{color:#666;font-size:13px;}</style></head><body><h2>تقرير مالي — شركة فارق للإنتاج</h2><p>تاريخ التصدير: ${new Date().toLocaleDateString("ar-LY")}</p><p>إجمالي المحصّل: ${all(collectedOf(contracts))} | غير محصّل: ${all(remainingOf(contracts))}</p><table><thead><tr class="sp"><td colspan="6"></td></tr><tr><th>النوع</th><th>العميل</th><th>إجمالي العقد</th><th>المحصّل</th><th>الحالة</th><th>تاريخ البدء</th></tr></thead><tbody>${rows}</tbody><tfoot><tr class="sp"><td colspan="6"></td></tr></tfoot></table></body>`);
 }
 
 function IncomeScreen({ contracts, clients, onRefresh, refreshing, onView, tab, setTab }) {
+  const money = useMoney();
   const live = contracts.filter(c=>c.status!=="cancelled");
-  const collected = contracts.reduce((s,c)=>s+paidOf(c),0);
+  const collected = collectedOf(contracts);
   const unpaid = live.map(c=>({ c, amt:Math.max(0,totalOf(c)-paidOf(c)), next:payParts(c).find(p=>!p.paid) })).filter(x=>x.amt>0)
     .sort((a,b)=>(a.next?.days??9999)-(b.next?.days??9999));
-  const remaining = unpaid.reduce((s,x)=>s+x.amt,0);
+  const remaining = remainingOf(contracts);
   const got = receipts(contracts).sort((a,b)=>new Date(b.date||0)-new Date(a.date||0));
   const since = new Date(); since.setDate(since.getDate()-30);
-  const last30 = got.filter(r=>r.date&&new Date(r.date)>=since).reduce((s,r)=>s+r.amt,0);
-  const year = got.filter(r=>r.date&&new Date(r.date).getFullYear()===NOW.getFullYear()).reduce((s,r)=>s+r.amt,0);
-  const sumType = (t,k) => live.reduce((s,c)=>s+getItems(c).filter(i=>i.type===t).reduce((a,i)=>a+Number(i[k]||0),0),0);
-  const byClient = clients.map(cl=>{ const cc=live.filter(c=>c.clientId===cl.id); return { id:cl.id, name:cl.name, n:cc.length, total:cc.reduce((s,c)=>s+totalOf(c),0), got:cc.reduce((s,c)=>s+paidOf(c),0) }; }).filter(x=>x.total>0).sort((a,b)=>b.total-a.total);
-  const types = [["video","الفيديوهات",sumType("video","amount"),null],["design","التصاميم",sumType("design","sale"),sumType("design","profit")],["ad","الإعلانات الممولة",sumType("ad","sale"),sumType("ad","profit")]].filter(t=>t[2]>0);
+  const sumGot = l => l.reduce((m,x)=>{ const k=x.c.currency||"LYD"; m[k]=(m[k]||0)+x.amt; return m; },{});
+  const last30 = sumGot(got.filter(r=>r.date&&new Date(r.date)>=since));
+  const year = sumGot(got.filter(r=>r.date&&new Date(r.date).getFullYear()===NOW.getFullYear()));
+  const sumType = (t,get) => sumCur(live,c=>getItems(c).filter(i=>i.type===t).reduce((a,i)=>a+get(i),0));
+  const has = m => Object.values(m).some(v=>v>0);
+  const byClient = clients.map(cl=>{ const cc=live.filter(c=>c.clientId===cl.id); return { id:cl.id, name:cl.name, n:cc.length, total:sumCur(cc,totalOf), got:sumCur(cc,paidOf) }; }).filter(x=>has(x.total)).sort((a,b)=>(b.total.LYD||0)-(a.total.LYD||0));
+  const types = [["video","الفيديوهات",sumType("video",itemRevenue)],["design","التصاميم",sumType("design",itemRevenue),"حصة الشركة فقط"],["ad","الإعلانات الممولة",sumType("ad",itemRevenue),"مكسب الشركة",sumType("ad",itemProfit)]].filter(t=>has(t[2]));
+  const curs = curList(sumCur(live,totalOf)).map(([k])=>k);
   return (
-    <Screen onRefresh={onRefresh} refreshing={refreshing}>
-      <section className="hero"><div className="lbl">إجمالي المحصّل</div><Amount value={collected}/></section>
+    <Screen onRefresh={onRefresh} refreshing={refreshing} wide={tab==="overview"&&contracts.length>0}>
+      <section className="hero"><EyeBtn>إجمالي المحصّل</EyeBtn><Total m={collected}/></section>
       <div className="seg">{[["overview","نظرة عامة"],["unpaid",`غير محصّل (${unpaid.length})`],["clients","حسب العميل"]].map(([k,l])=><button key={k} className={tab===k?"on":""} onClick={()=>setTab(k)}>{l}</button>)}</div>
       {contracts.length===0&&<Empty icon="wallet" title="لا توجد بيانات دخل بعد" sub="أضف عقوداً لبدء تتبع دخلك"/>}
 
-      {tab==="overview"&&contracts.length>0&&<>
+      {tab==="overview"&&contracts.length>0&&<div className="cols two">
         <section className="card stack">
-          <div><div className="kv"><span>محصّل</span><b className="t-green">{fmt(collected)}</b></div><div className="kv"><span>باقي للتحصيل</span><b>{fmt(remaining)}</b></div></div>
-          <Bar value={collected} total={collected+remaining} tone="green"/>
+          {curs.map(k=><div key={k}><div className="kv"><span>محصّل</span><b className="t-green">{money(collected[k],k)}</b></div><div className="kv"><span>باقي للتحصيل</span><b>{money(remaining[k],k)}</b></div><Bar value={collected[k]||0} total={(collected[k]||0)+(remaining[k]||0)} tone="green"/></div>)}
         </section>
         <section className="card">
-          <div className="kv"><span>استلمت آخر 30 يوم</span><b>{fmt(last30)}</b></div>
-          <div className="kv"><span>استلمت سنة {NOW.getFullYear()}</span><b>{fmt(year)}</b></div>
-          <div className="kv"><span>قيمة العقود الجارية</span><b>{fmt(live.filter(c=>c.status==="active").reduce((s,c)=>s+revenueOf(c),0))}</b></div>
+          <div className="kv"><span>استلمت آخر 30 يوم</span><b><Sum m={last30}/></b></div>
+          <div className="kv"><span>استلمت سنة {NOW.getFullYear()}</span><b><Sum m={year}/></b></div>
+          <div className="kv"><span>قيمة العقود الجارية</span><b><Sum m={sumCur(live.filter(c=>c.status==="active"),revenueOf)}/></b></div>
           <small className="muted">المبالغ المستلمة محسوبة حسب موعد كل دفعة</small>
         </section>
-        {types.length>0&&<section className="card list"><div className="hd"><h2>الإيراد حسب النوع</h2></div>{types.map(([k,l,rev,prof])=><div key={k} className="row"><IcoBox name={ITEM_ICO[k]}/><span className="main"><b>{l}</b>{prof!==null&&<small>مكسب الشركة {fmt(prof)}</small>}</span><span className="end"><b>{fmt(rev)}</b></span></div>)}</section>}
-        {got.length>0&&<section className="card list"><div className="hd"><h2>آخر المبالغ المستلمة</h2></div>{got.slice(0,6).map((r,i)=><button key={i} className="row" onClick={()=>onView(r.c)}><Avatar name={r.c.clientName}/><span className="main"><b>{r.c.clientName}</b><small>{r.date?fmtDate(r.date):KIND_SHORT[contractCat(r.c)]}</small></span><span className="end"><b className="green">{fmt(r.amt,r.c.currency)}</b></span></button>)}</section>}
+        {types.length>0&&<section className="card list"><div className="hd"><h2>الإيراد حسب النوع</h2></div>{types.map(([k,l,rev,note,prof])=><div key={k} className="row"><IcoBox name={ITEM_ICO[k]}/><span className="main"><b>{l}</b>{note&&<small>{note}{prof&&<> <Sum m={prof}/></>}</small>}</span><span className="end"><b><Sum m={rev}/></b></span></div>)}</section>}
+        {got.length>0&&<section className="card list"><div className="hd"><h2>آخر المبالغ المستلمة</h2></div>{got.slice(0,6).map((r,i)=><button key={i} className="row" onClick={()=>onView(r.c)}><Avatar name={r.c.clientName}/><span className="main"><b>{r.c.clientName}</b><small>{r.date?fmtDate(r.date):KIND_SHORT[contractCat(r.c)]}</small></span><span className="end"><b className="green">{money(r.amt,r.c.currency)}</b></span></button>)}</section>}
         <button className="btn full" onClick={()=>exportReport(contracts)}><Icon name="download" size={18}/>تصدير تقرير PDF</button>
-      </>}
+      </div>}
 
       {tab==="unpaid"&&contracts.length>0&&(unpaid.length===0
         ? <Empty icon="check" title="كل المبالغ محصّلة"/>
-        : <section className="card list"><div className="hd"><h2>باقي {fmt(remaining)}</h2></div>{unpaid.map(({c,amt,next})=>{ const d=next?.days??null, tone=c.status==="stand_by"||d===null?"":d<0?"red":d<=7?"amber":""; return <button key={c.id} className="row" onClick={()=>onView(c)}><Avatar name={c.clientName}/><span className="main"><b>{c.clientName}</b><small className={tone}>{next?.label}{c.status==="stand_by"?" · العقد في الانتظار":d===null?"":d<0?` · متأخرة ${inDays(d)}`:` · ${inDays(d)}`}</small></span><span className="end"><b>{fmt(amt,c.currency)}</b></span></button>; })}</section>)}
+        : <section className="card list"><div className="hd"><h2>باقي للتحصيل</h2><b><Sum m={remaining}/></b></div>{unpaid.map(({c,amt,next})=>{ const d=next?.days??null, tone=c.status==="stand_by"||d===null?"":d<0?"red":d<=7?"amber":""; return <button key={c.id} className="row" onClick={()=>onView(c)}><Avatar name={c.clientName}/><span className="main"><b>{c.clientName}</b><small className={tone}>{next?.label}{c.status==="stand_by"?" · العقد في الانتظار":d===null?"":d<0?` · متأخرة ${inDays(d)}`:` · ${inDays(d)}`}</small></span><span className="end"><b>{money(amt,c.currency)}</b></span></button>; })}</section>)}
 
-      {tab==="clients"&&byClient.length>0&&<section className="card list">{byClient.map(x=><div key={x.id} style={{ padding:"4px 0 14px" }}><div className="row"><Avatar name={x.name}/><span className="main"><b>{x.name}</b><small>{count(x.n,"contract")}</small></span><span className="end"><b>{fmt(x.total)}</b><small>محصّل {fmt(x.got)}</small></span></div><Bar value={x.got} total={x.total} tone="green"/></div>)}</section>}
+      {tab==="clients"&&byClient.length>0&&<section className="card list">{byClient.map(x=><div key={x.id} style={{ padding:"4px 0 14px" }}><div className="row"><Avatar name={x.name}/><span className="main"><b>{x.name}</b><small>{count(x.n,"contract")}</small></span><span className="end"><b><Sum m={x.total}/></b><small>محصّل <Sum m={x.got}/></small></span></div>{curList(x.total).map(([k,v])=><Bar key={k} value={x.got[k]||0} total={v} tone="green"/>)}</div>)}</section>}
     </Screen>
   );
 }
@@ -1287,7 +1378,7 @@ function SettingsPage({ settings, onSave, theme, onThemeChange, onClose }) {
   };
   const notify = f.notifyPayments!==false;
   return (
-    <div className="page">
+    <Page onClose={onClose}>
       <TopBar start={<BackBtn onClick={onClose}/>} title="الإعدادات"/>
       <Screen>
         <section className="card list">
@@ -1315,12 +1406,13 @@ function SettingsPage({ settings, onSave, theme, onThemeChange, onClose }) {
         </section>
         <button className="btn danger full" onClick={()=>{ sessionStorage.removeItem("auth"); window.location.reload(); }}>تسجيل الخروج</button>
       </Screen>
-    </div>
+    </Page>
   );
 }
 
 // ─── App Root ─────────────────────────────────────────────────────
-const SAVE_ERR = "تعذر حفظ العقد. تأكد من الإنترنت وحاول مرة أخرى";
+const NET = "تأكد من الإنترنت وحاول مرة أخرى";
+const SAVE_ERR = `تعذر حفظ العقد. ${NET}`, DEL_ERR = `تعذر الحذف. ${NET}`;
 const NAV = [["dashboard","الرئيسية","home"],["contracts","العقود","contracts"],["clients","العملاء","clients"],["income","الدخل","wallet"]];
 
 export default function App() {
@@ -1329,6 +1421,10 @@ export default function App() {
   const [clients, setClients] = useState([]);
   const [ideas, setIdeas] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState(false);
+  const [toast, setToast] = useState(null);
+  useEffect(()=>{ if(!toast) return; const t=setTimeout(()=>setToast(null),6000); return ()=>clearTimeout(t); },[toast]);
+  const fail = msg => { setToast({ msg }); return false; };
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState("dashboard");
   const [cm, setCm] = useState(null);
@@ -1341,7 +1437,8 @@ export default function App() {
   const back = () => setPages(s=>s.slice(0,-1));
   const toggleHide = () => { localStorage.setItem("fareq_hide",hide?"0":"1"); setHide(!hide); };
   const [dismissedNotifs, setDismissedNotifs] = useState(()=>getStoredNotifs());
-  const [readNotifs, setReadNotifs] = useState([]);
+  const [readNotifs, setReadNotifs] = useState(getReadNotifs);
+  const markRead = ids => { const all=[...new Set([...readNotifs,...ids])]; setReadNotifs(all); saveReadNotifs(all); };
   const [theme, setTheme] = useState(()=>{
     const saved=initSettings.theme||"dark";
     document.documentElement.setAttribute("data-theme",saved);
@@ -1357,11 +1454,13 @@ export default function App() {
   const handleSettingsSave = ns => { setSettings(ns); saveSettings(ns); };
 
   const loadData = async () => {
-    const [{ data:c },{ data:cl },{ data:ig }] = await Promise.all([
+    const res = await Promise.all([
       supabase.from("contracts").select("*").order("id",{ascending:false}),
       supabase.from("clients").select("*").order("id",{ascending:false}),
       supabase.from("ideas").select("*").order("id",{ascending:false}),
-    ]);
+    ]).catch(()=>null);
+    if (!res || res.some(x=>x.error)) return false;
+    const [c,cl,ig] = res.map(x=>x.data);
     const mapped = (c||[]).map(toApp);
     // عقد منتهي المدة بدون إكمال الدفع أو الفيديوهات → معلق
     const autoFixed = mapped.map(contract => {
@@ -1377,9 +1476,11 @@ export default function App() {
     setContracts(autoFixed);
     setClients((cl||[]).map(toAppCl));
     setIdeas((ig||[]).map(toAppIdea));
+    return true;
   };
-  useEffect(()=>{ if(!auth) return; loadData().then(()=>setLoading(false)); },[auth]);
-  const handleRefresh = async () => { setRefreshing(true); await loadData(); setRefreshing(false); };
+  useEffect(()=>{ if(!auth) return; loadData().then(ok=>{ setLoadErr(!ok); setLoading(false); }); },[auth]);
+  const retryLoad = async () => { setLoading(true); const ok=await loadData(); setLoadErr(!ok); setLoading(false); };
+  const handleRefresh = async () => { setRefreshing(true); if(!await loadData()) fail(`تعذر تحديث البيانات. ${NET}`); setRefreshing(false); };
 
   const doLogin = () => {
     const creds = JSON.parse(localStorage.getItem("fareq_pw")||JSON.stringify(DEFAULT_CREDENTIALS));
@@ -1402,23 +1503,24 @@ export default function App() {
     const d2s={...mergedC,statusHistory:hist};
     if (mergedC.id) {
       const {data}=await supabase.from("contracts").update(toDB(d2s)).eq("id",mergedC.id).select().single();
-      if(!data){ alert(SAVE_ERR); return; }
+      if(!data){ fail(SAVE_ERR); return; }
       setContracts(p=>p.map(x=>x.id===mergedC.id?toApp(data):x));
     } else {
       const ih=[{status:finalStatus,date:new Date().toISOString()}];
       const {data}=await supabase.from("contracts").insert(toDB({...mergedC,statusHistory:ih})).select().single();
-      if(!data){ alert(SAVE_ERR); return; }
+      if(!data){ fail(SAVE_ERR); return; }
       setContracts(p=>[toApp(data),...p]);
     }
+    setToast(null);
     setCm(null);
   };
 
   const delContract=id=>setConfirm({ msg:"هل تريد حذف هذا العقد نهائياً؟", confirmLabel:"تأكيد الحذف",
-    onConfirm:async()=>{ await supabase.from("contracts").delete().eq("id",id); setContracts(p=>p.filter(c=>c.id!==id)); setPages(s=>s.filter(x=>!(x.k==="contract"&&x.id===id))); setConfirm(null); }
+    onConfirm:async()=>{ const {error}=await supabase.from("contracts").delete().eq("id",id); if(error){ setConfirm(null); fail(DEL_ERR); return; } setContracts(p=>p.filter(c=>c.id!==id)); setPages(s=>s.filter(x=>!(x.k==="contract"&&x.id===id))); setConfirm(null); }
   });
 
   const cancelContract=id=>setConfirm({ msg:"هل تريد إلغاء هذا العقد؟", confirmLabel:"نعم، إلغاء", icon:"cancel",
-    onConfirm:async()=>{ const c=contracts.find(x=>x.id===id); if(!c) return; const hist=addHist(c,"cancelled"); const updated={...c,status:"cancelled",statusHistory:hist}; const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single(); if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x)); setConfirm(null); }
+    onConfirm:async()=>{ const c=contracts.find(x=>x.id===id); if(!c) return; const hist=addHist(c,"cancelled"); const updated={...c,status:"cancelled",statusHistory:hist}; const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single(); if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x)); else fail(SAVE_ERR); setConfirm(null); }
   });
 
   const togglePay=async(id,field)=>{
@@ -1430,7 +1532,9 @@ export default function App() {
     updated.status=autoStatus(c,updated);
     updated.statusHistory=addHist(c,updated.status);
     const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single();
-    if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
+    if(!data) return fail(SAVE_ERR);
+    setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
+    return true;
   };
 
   const updateVideoDone=async(id,count)=>{
@@ -1439,39 +1543,54 @@ export default function App() {
     updated.status=autoStatus(c,updated);
     updated.statusHistory=addHist(c,updated.status);
     const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single();
-    if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
+    if(!data) return fail(SAVE_ERR);
+    setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
+    return true;
   };
 
   const updateItemDone=async(cid,itemId,done)=>{
     const c=contracts.find(x=>x.id===cid); if(!c) return;
     const items=getItems(c).map(it=>it.id===itemId?{...it,done}:it);
     const {data}=await supabase.from("contracts").update(toDB({...c,items})).eq("id",cid).select().single();
-    if(data) setContracts(p=>p.map(x=>x.id===cid?toApp(data):x));
+    if(!data) return fail(SAVE_ERR);
+    setContracts(p=>p.map(x=>x.id===cid?toApp(data):x));
   };
 
-  const handlePdfExported=async id=>{
-    const c=contracts.find(x=>x.id===id); if(!c) return;
-    const hist=addHist(c,"active");
-    const updated={...c,deposit50Paid:true,status:"active",statusHistory:hist};
-    const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",id).select().single();
-    if(data) setContracts(p=>p.map(x=>x.id===id?toApp(data):x));
+  // التصدير لا يغيّر العقد. نسأل عن الدفعة فقط إذا لم تكن مسجلة
+  const handlePdfExported=id=>{
+    const c=contracts.find(x=>x.id===id); if(!c||c.deposit50Paid||c.status==="cancelled") return;
+    const p=payParts(c)[0]; if(!(p.amt>0)) return;
+    setConfirm({ msg:p.label==="المبلغ كاملاً"?"هل استلمت المبلغ كاملاً؟":"هل استلمت الدفعة الأولى؟", sub:hide?null:fmt(p.amt,c.currency), icon:"wallet", tone:"green", confirmLabel:"نعم، استلمتها", cancelLabel:"ليس بعد",
+      onConfirm:async()=>{ await togglePay(id,"deposit50Paid"); setConfirm(null); } });
   };
 
-  const saveClient=async c=>{ if(c.id){ const {data}=await supabase.from("clients").update(toDBCl(c)).eq("id",c.id).select().single(); if(data) setClients(p=>p.map(x=>x.id===c.id?toAppCl(data):x)); } else { const {data}=await supabase.from("clients").insert(toDBCl(c)).select().single(); if(data) setClients(p=>[toAppCl(data),...p]); } setClm(null); };
-  const delClient=async id=>{ await supabase.from("clients").delete().eq("id",id); setClients(p=>p.filter(c=>c.id!==id)); setIdeas(p=>p.filter(i=>i.clientId!==id)); };
+  const saveClient=async c=>{
+    const t=supabase.from("clients");
+    const {data}=await (c.id?t.update(toDBCl(c)).eq("id",c.id):t.insert(toDBCl(c))).select().single();
+    if(!data) return fail(`تعذر حفظ العميل. ${NET}`);
+    const saved=toAppCl(data);
+    setClients(p=>c.id?p.map(x=>x.id===c.id?saved:x):[saved,...p]);
+    setToast(null);
+    setClm(null);
+    return saved;
+  };
+  const delClient=async id=>{ const {error}=await supabase.from("clients").delete().eq("id",id); if(error) return fail(DEL_ERR); setClients(p=>p.filter(c=>c.id!==id)); setIdeas(p=>p.filter(i=>i.clientId!==id)); return true; };
 
   const addIdea=async(clientId,title)=>{
     const {data,error}=await supabase.from("ideas").insert(toDBIdea({clientId,title,script:"",done:false,doneAt:null,contractId:null})).select().single();
-    if(error){ alert("تعذر حفظ الفكرة"); return; }
-    if(data) setIdeas(p=>[toAppIdea(data),...p]);
+    if(error||!data) return fail(`تعذر حفظ الفكرة. ${NET}`);
+    setIdeas(p=>[toAppIdea(data),...p]);
+    return true;
   };
   const updateIdea=async(id,patch)=>{
-    setIdeas(p=>p.map(i=>i.id===id?{...i,...patch}:i));
     const {error}=await supabase.from("ideas").update(toDBIdeaPatch(patch)).eq("id",id);
-    if(error) alert("تعذر حفظ التعديل");
+    if(error) return fail(`تعذر حفظ التعديل. ${NET}`);
+    setIdeas(p=>p.map(i=>i.id===id?{...i,...patch}:i));
+    return true;
   };
   const delIdea=async id=>{
-    await supabase.from("ideas").delete().eq("id",id);
+    const {error}=await supabase.from("ideas").delete().eq("id",id);
+    if(error) return fail(DEL_ERR);
     setIdeas(p=>p.filter(i=>i.id!==id));
   };
   const goTo=(t,arg)=>{
@@ -1483,10 +1602,10 @@ export default function App() {
   };
 
   // ─── التنبيهات (مكان واحد) ───
-  const notifications = useMemo(()=>buildNotifications(contracts).filter(n=>!dismissedNotifs.includes(n.id)),[contracts,dismissedNotifs]);
+  const notifications = useMemo(()=>buildNotifications(contracts,hide).filter(n=>!dismissedNotifs.includes(n.id)),[contracts,dismissedNotifs,hide]);
   const notifsWithRead = notifications.map(n=>({...n, read:readNotifs.includes(n.id)}));
   const unreadCount = notifsWithRead.filter(n=>!n.read).length;
-  const handleMarkAllRead = () => setReadNotifs(notifications.map(n=>n.id));
+  const handleMarkAllRead = () => markRead(notifications.map(n=>n.id));
   const handleDismissNotif = (id) => {
     const newDismissed = [...dismissedNotifs, id];
     setDismissedNotifs(newDismissed);
@@ -1529,6 +1648,15 @@ export default function App() {
     </div>
   );
 
+  const toastEl = toast&&<div className="toast" role="alert"><Icon name="alert" size={18}/><span>{toast.msg}</span><button onClick={()=>setToast(null)} aria-label="إغلاق"><Icon name="close" size={16}/></button></div>;
+  if (loadErr) return (
+    <div className="app">
+      {bar(logo,false)}
+      <main className="screen"><Empty icon="alert" title="تعذر تحميل البيانات" sub="بياناتك محفوظة. تأكد من الإنترنت وحاول مرة أخرى" cta="إعادة المحاولة" onAdd={retryLoad}/></main>
+      {pages.filter(p=>p.k==="settings").map((p,i)=><SettingsPage key={i} settings={settings} onSave={handleSettingsSave} theme={theme} onThemeChange={handleThemeChange} onClose={back}/>)}
+    </div>
+  );
+
   const ideaProps = { onAddIdea:addIdea, onUpdateIdea:updateIdea, onDeleteIdea:delIdea, onVideoUpdate:updateVideoDone, onRefresh:handleRefresh };
   const common = { contracts, clients, onRefresh:handleRefresh, refreshing };
   const viewContract = c => open({ k:"contract", id:c.id });
@@ -1536,7 +1664,7 @@ export default function App() {
 
   const renderPage = p => {
     if (p.k==="settings") return <SettingsPage settings={settings} onSave={handleSettingsSave} theme={theme} onThemeChange={handleThemeChange} onClose={back}/>;
-    if (p.k==="notifs") return <NotificationCenter notifications={notifsWithRead} onClose={back} onMarkAllRead={handleMarkAllRead} onDismiss={handleDismissNotif} onOpen={n=>{ setReadNotifs(r=>[...r,n.id]); open({ k:"contract", id:n.cid }); }}/>;
+    if (p.k==="notifs") return <NotificationCenter notifications={notifsWithRead} onClose={back} onMarkAllRead={handleMarkAllRead} onDismiss={handleDismissNotif} onOpen={n=>{ markRead([n.id]); open({ k:"contract", id:n.cid }); }}/>;
     if (p.k==="search") return <GlobalSearch contracts={contracts} clients={clients} onClose={back} onViewContract={viewContract} onViewClient={viewClient}/>;
     if (p.k==="ideas") return <IdeasPage clients={clients} contracts={contracts} ideas={ideas} onClose={back} onOpen={id=>viewClient(id,"ideas")}/>;
     if (p.k==="client") {
@@ -1548,9 +1676,10 @@ export default function App() {
   };
 
   return (
+    <Privacy.Provider value={{ hide, toggle:toggleHide }}>
     <div className="app">
       {bar(tab==="dashboard"?logo:NAV.find(n=>n[0]===tab)[1], unreadCount>0)}
-      {tab==="dashboard"&&<Dashboard {...common} goTo={goTo} onView={viewContract} onReport={()=>exportReport(contracts)} hide={hide} onHide={toggleHide}/>}
+      {tab==="dashboard"&&<Dashboard {...common} goTo={goTo} onView={viewContract} onReport={()=>exportReport(contracts)}/>}
       {tab==="contracts"&&<ContractsScreen {...common} filter={cFilter} setFilter={setCFilter} onAdd={()=>setCm("new")} onView={viewContract}/>}
       {tab==="clients"&&<ClientsScreen {...common} onAdd={()=>setClm("new")} onView={id=>viewClient(id)}/>}
       {tab==="income"&&<IncomeScreen {...common} tab={iTab} setTab={setITab} onView={viewContract}/>}
@@ -1558,9 +1687,11 @@ export default function App() {
       <nav className="nav">{NAV.map(([k,l,ic])=><button key={k} className={tab===k?"on":""} aria-current={tab===k?"page":undefined} onClick={()=>setTab(k)}><Icon name={ic} size={22}/>{l}</button>)}</nav>
 
       {pages.map((p,i)=><div key={i} style={{ display:"contents" }}>{renderPage(p)}</div>)}
-      {cm!==null&&<ContractForm contract={cm==="new"?null:cm} clients={clients} onClose={()=>setCm(null)} onSave={saveContract} defaultCurrency={settings.defaultCurrency}/>}
+      {cm!==null&&<ContractForm contract={cm==="new"?null:cm} clients={clients} onClose={()=>setCm(null)} onSave={saveContract} onSaveClient={saveClient} defaultCurrency={settings.defaultCurrency}/>}
       {clm!==null&&<ClientForm client={clm==="new"?null:clm} onClose={()=>setClm(null)} onSave={saveClient}/>}
       {confirm&&<ConfirmDialog {...confirm} onCancel={()=>setConfirm(null)}/>}
+      {toastEl}
     </div>
+    </Privacy.Provider>
   );
 }
