@@ -90,12 +90,17 @@ const pay = c => {
   const fin = full ? 0 : vPart/2;
   return { sign, fin, total: sign+fin };
 };
-// يكتمل العقد فقط إذا دُفعت كل الدفعات وتنفذت كل الفيديوهات
+// المتبقي من الشغل: الفيديوهات والتصاميم لكل واحد عدّاده
+const videosLeft = c => Math.max(0, Number(c.videoCount||0)-Number(c.videoDone||0));
+const designsOf = c => getItems(c).filter(i=>i.type==="design").reduce((s,i)=>({ done:s.done+Math.min(Number(i.done||0),Number(i.qty||0)), total:s.total+Number(i.qty||0) }),{ done:0, total:0 });
+const designsLeft = c => { const d=designsOf(c); return d.total-d.done; };
+const workLeft = c => videosLeft(c)+designsLeft(c);
+// يكتمل العقد فقط إذا دُفعت كل الدفعات وتنفذت كل الفيديوهات والتصاميم
 const isFulfilled = c => {
   const paid = c.deposit50Paid && (pay(c).fin<=0 || c.final50Paid);
-  return !!paid && Number(c.videoDone||0) >= Number(c.videoCount||0);
+  return !!paid && workLeft(c)===0;
 };
-// الحالة الجديدة بعد تعديل الدفع أو الفيديوهات: تتغير فقط عندما يتحقق شرط الاكتمال أو يزول
+// الحالة الجديدة بعد تعديل الدفع أو الفيديوهات أو التصاميم: تتغير فقط عندما يتحقق شرط الاكتمال أو يزول
 const autoStatus = (prev, next) => {
   if (next.status==="cancelled") return next.status;
   const was = !!prev && isFulfilled(prev), now = isFulfilled(next);
@@ -165,15 +170,16 @@ const payParts = c => {
   if (p.fin>0) parts.push({ field:"final50Paid", label:"الدفعة الثانية", amt:p.fin, paid:!!c.final50Paid, date:c.final50Date });
   return parts.map(x=>({ ...x, days:x.date?daysDiff(x.date):null }));
 };
-const videosLeft = c => Math.max(0, Number(c.videoCount||0)-Number(c.videoDone||0));
-const isLate = c => isOpen(c) && (payParts(c).some(p=>!p.paid&&p.days!==null&&p.days<0) || (c.endDate&&daysDiff(c.endDate)<0&&videosLeft(c)>0));
+const isLate = c => isOpen(c) && (payParts(c).some(p=>!p.paid&&p.days!==null&&p.days<0) || (c.endDate&&daysDiff(c.endDate)<0&&workLeft(c)>0));
 
 // "المطلوب منك": المتأخر أولاً، ثم ما يقترب خلال 7 أيام
 const buildTasks = contracts => contracts.filter(isOpen).flatMap(c => {
   const out = payParts(c).filter(p=>!p.paid&&p.days!==null&&p.days<=7)
     .map(p=>({ id:`${c.id}-${p.field}`, c, days:p.days, icon:"wallet", title:`${p.label} · ${c.clientName}`, sub:p.days<0?`متأخرة ${inDays(p.days)}`:`موعدها ${inDays(p.days)}`, end:fmt(p.amt,c.currency), money:true }));
-  const d = c.endDate?daysDiff(c.endDate):null, left = videosLeft(c);
-  if (d!==null && d<=7 && left>0) out.push({ id:`${c.id}-videos`, c, days:d, icon:"video", title:`باقي ${count(left,"video")} · ${c.clientName}`, sub:d<0?`انتهى العقد ${inDays(d)}`:`ينتهي العقد ${inDays(d)}`, end:`${c.videoDone||0}/${c.videoCount}` });
+  const d = c.endDate?daysDiff(c.endDate):null, ds = designsOf(c);
+  if (d!==null && d<=7) [["video",videosLeft(c),`${c.videoDone||0}/${c.videoCount}`],["design",designsLeft(c),`${ds.done}/${ds.total}`]].forEach(([w,left,end])=>{
+    if (left>0) out.push({ id:`${c.id}-${w}`, c, days:d, icon:ITEM_ICO[w], title:`باقي ${count(left,w)} · ${c.clientName}`, sub:d<0?`انتهى العقد ${inDays(d)}`:`ينتهي العقد ${inDays(d)}`, end });
+  });
   return out;
 }).sort((a,b)=>a.days-b.days);
 
@@ -343,7 +349,6 @@ function buildNotifications(contracts, hide) {
   const now = new Date();
   contracts.forEach(c => {
     if (c.status === "cancelled" || c.status === "stand_by") return;
-    const vc = Number(c.videoCount||0), vd = Number(c.videoDone||0);
 
     // دفعات قريبة / مستحقة
     if (!c.final50Paid && c.final50Date && pay(c).fin>0) {
@@ -372,8 +377,8 @@ function buildNotifications(contracts, hide) {
       if (d !== null && d >= 0 && d <= 3) {
         notifs.push({ cid:c.id, id:`end-${c.id}`, group:"deadlines", type:d===0?"u":"w", msg:`عقد ${c.clientName} ينتهي ${inDays(d)}`, time:fmtDate(c.endDate) });
       }
-      if (d !== null && d < 0 && vc > 0 && vd < vc) {
-        notifs.push({ cid:c.id, id:`expired-${c.id}`, group:"deadlines", type:"u", msg:`انتهى عقد ${c.clientName} ولم تكتمل الفيديوهات (${vd}/${vc})` });
+      if (d !== null && d < 0 && workLeft(c) > 0) {
+        notifs.push({ cid:c.id, id:`expired-${c.id}`, group:"deadlines", type:"u", msg:`انتهى عقد ${c.clientName} وباقي ${[videosLeft(c)>0&&count(videosLeft(c),"video"),designsLeft(c)>0&&count(designsLeft(c),"design")].filter(Boolean).join(" و")}` });
       }
     }
 
@@ -642,10 +647,10 @@ const waLink = phone => { const n=(phone||"").replace(/\D/g,""); return n ? `htt
 
 function ContractRow({ c, onClick, showClient=true }) {
   const money = useMoney();
-  const s = statusText(c), vc = Number(c.videoCount||0);
+  const s = statusText(c), vc = Number(c.videoCount||0), ds = designsOf(c);
   const d = isOpen(c)&&c.endDate ? daysDiff(c.endDate) : null;
   const cat = contractCat(c);
-  const sub = [showClient&&!(cat==="video"&&vc>0)?KIND_SHORT[cat]:null, vc>0?`${c.videoDone||0}/${vc} فيديو`:null, d!==null?(d<0?`انتهى ${inDays(d)}`:`ينتهي ${inDays(d)}`):fmtDate(c.startDate)].filter(Boolean).join(" · ");
+  const sub = [showClient&&!(cat==="video"&&vc>0)&&!(cat==="design"&&ds.total>0)?KIND_SHORT[cat]:null, vc>0?`${c.videoDone||0}/${vc} فيديو`:null, ds.total>0?`${ds.done}/${ds.total} تصميم`:null, d!==null?(d<0?`انتهى ${inDays(d)}`:`ينتهي ${inDays(d)}`):fmtDate(c.startDate)].filter(Boolean).join(" · ");
   return (
     <button className="row" onClick={onClick}>
       {showClient?<Avatar name={c.clientName}/>:<IcoBox name={cat==="multi"?"contracts":ITEM_ICO[cat]}/>}
@@ -823,6 +828,13 @@ function ContractPage({ c, onClose, onEdit, onDelete, onCancel, onToggle, onVide
           </section>
         )}
 
+        {items.filter(it=>it.type==="design"&&Number(it.qty)>0).map(it=>{ const total=Number(it.qty), done=Number(it.done||0), rest=Math.max(0,total-done); return (
+          <section key={it.id} className="card stack">
+            <div className="hd"><div><h2>التصاميم</h2><small className={rest?"muted":"t-green"}>{rest?`باقي ${count(rest,"design")}`:"تم تنفيذ الكل"}</small></div><Stepper label="التصاميم المنفذة" value={done} total={total} onChange={v=>onItemDone(c.id,it.id,v)}/></div>
+            <Bar value={done} total={total} tone={rest?"":"green"}/>
+          </section>
+        ); })}
+
         <section className="card list">
           <div className="hd"><h2>البنود</h2></div>
           {items.map(it=>(
@@ -832,7 +844,6 @@ function ContractPage({ c, onClose, onEdit, onDelete, onCancel, onToggle, onVide
                 <b>{it.type==="video"?count(Number(it.qty||0),"video"):it.type==="design"?count(Number(it.qty||0),"design"):`إعلان ممول · ${num(it.usd)} $`}</b>
                 <small>{[money(itemSale(it),cur), Number(it.presenterAmount)>0?`منها للوجه الإعلامي ${money(it.presenterAmount,cur)}`:null, itemProfit(it)>0?`${it.share?`حصة الشركة ${it.share}%:`:"مكسب الشركة"} ${money(itemProfit(it),cur)}`:null].filter(Boolean).join(" · ")}</small>
               </span>
-              {it.type==="design"&&<Stepper label="التصاميم المنفذة" value={Number(it.done||0)} total={Number(it.qty||0)} onChange={v=>onItemDone(c.id,it.id,v)}/>}
             </div>
           ))}
           {profit>0&&<div className="kv total"><span>مكسب الشركة (داخلي)</span><b>{money(profit,cur)}</b></div>}
@@ -1462,14 +1473,13 @@ export default function App() {
     if (!res || res.some(x=>x.error)) return false;
     const [c,cl,ig] = res.map(x=>x.data);
     const mapped = (c||[]).map(toApp);
-    // عقد منتهي المدة بدون إكمال الدفع أو الفيديوهات → معلق
+    // عقد منتهي المدة بدون إكمال الدفع أو الفيديوهات أو التصاميم → معلق
     const autoFixed = mapped.map(contract => {
       if(contract.status==="cancelled"||contract.status==="completed"||contract.status==="stand_by") return contract;
       if(contract.endDate){
         const t=new Date(); t.setHours(0,0,0,0);
         const dLeft=Math.round((new Date(contract.endDate)-t)/86400000);
-        const vc=Number(contract.videoCount||0),vd=Number(contract.videoDone||0);
-        if(dLeft<0&&((pay(contract).fin>0&&!contract.final50Paid)||(vc>0&&vd<vc))) return {...contract, status:"pending"};
+        if(dLeft<0&&((pay(contract).fin>0&&!contract.final50Paid)||workLeft(contract)>0)) return {...contract, status:"pending"};
       }
       return contract;
     });
@@ -1495,8 +1505,7 @@ export default function App() {
     let finalStatus = autoStatus(prev, c);
     if(c.endDate && finalStatus !== "cancelled" && finalStatus !== "completed"){
       const dLeft = daysDiff(c.endDate);
-      const vc=Number(c.videoCount||0),vd=Number(c.videoDone||0);
-      if(dLeft!==null && dLeft<0 && ((pay(c).fin>0 && !c.final50Paid)||(vc>0&&vd<vc))) finalStatus="pending";
+      if(dLeft!==null && dLeft<0 && ((pay(c).fin>0 && !c.final50Paid)||workLeft(c)>0)) finalStatus="pending";
     }
     const mergedC = {...c, status: finalStatus};
     const hist=addHist(prev||mergedC, finalStatus);
@@ -1551,7 +1560,10 @@ export default function App() {
   const updateItemDone=async(cid,itemId,done)=>{
     const c=contracts.find(x=>x.id===cid); if(!c) return;
     const items=getItems(c).map(it=>it.id===itemId?{...it,done}:it);
-    const {data}=await supabase.from("contracts").update(toDB({...c,items})).eq("id",cid).select().single();
+    const updated={...c,items};
+    updated.status=autoStatus(c,updated);
+    updated.statusHistory=addHist(c,updated.status);
+    const {data}=await supabase.from("contracts").update(toDB(updated)).eq("id",cid).select().single();
     if(!data) return fail(SAVE_ERR);
     setContracts(p=>p.map(x=>x.id===cid?toApp(data):x));
   };
